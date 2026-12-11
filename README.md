@@ -1,18 +1,10 @@
 # ESP32 UART A2DP ブリッジ
 
-安価な **ESP32-WROOM-32** を、ただの USB-UART ケーブル1本で、Linux 音声ホスト用の
-Bluetooth A2DP トランスミッターに変えます。
+安価な **ESP32-WROOM-32** を、ただの USB-UART ケーブル1本で、Linux 音声ホスト用の Bluetooth A2DP トランスミッターに変えます。
 
-ホスト側の小さな C デーモン（`uartrelay`）が、1〜2個の名前付き FIFO から PCM を読み、
-**48 kHz / 256 kbps の Opus** に符号化して **921600 bps の UART** へ流します。ESP32 は
-Opus パケットをデコードし、32 KiB のリングに貯めて、**Classic A2DP** で Bluetooth
-スピーカーへ送ります。ESP32 側で Wi-Fi は一切起動しません。
+ホスト側の小さな C デーモン（`uartrelay`）が、1〜2個の名前付き FIFO から PCM を読み、**48 kHz / 256 kbps の Opus** に符号化して **921600 bps の UART** へ流します。ESP32 は Opus パケットをデコードし、32 KiB のリングに貯めて、**Classic A2DP** で Bluetooth スピーカーへ送ります。ESP32 側で Wi-Fi は一切起動しません。
 
-面白いのは「ESP32 が Bluetooth で鳴る」ことではなく、UART にクロック線がないことです。
-ホストと ESP32 は別々の水晶で動くため、送信レートを固定していると、ESP32 のバッファが
-ゆっくり枯渇したり溢れたりします。このプロジェクトはそのループを閉じます。ファームウェアは
-同じ UART 上で 10 秒ごとにリング残量を報告し、ホストはリングが 75 % になるように再生
-レートを微調整します。
+面白いのは「ESP32 が Bluetooth で鳴る」ことではなく、UART にクロック線がないことです。ホストと ESP32 は別々の水晶で動くため、送信レートを固定していると、ESP32 のバッファがゆっくり枯渇したり溢れたりします。このプロジェクトはそのループを閉じます。ファームウェアは同じ UART 上で 10 秒ごとにリング残量を報告し、ホストはリングが 75 % になるように再生レートを微調整します。
 
 ```sh
 git clone https://github.com/Chibiaoiro/esp32-uart-a2dp.git
@@ -52,29 +44,18 @@ git clone https://github.com/Chibiaoiro/esp32-uart-a2dp.git
                      Bluetooth speaker
 ```
 
-データは一方向（ホスト → ESP32）に流れ、戻るのは `[stat]` の残量行だけです。線路上を
-流れるのは3種類だけ — `A5 5C` のオーディオフレーム、`A5 5B` の音量フレーム、ASCII の
-`[stat]` 行です。詳しくは [docs/protocol.md](docs/protocol.md) を参照してください。
+データは一方向（ホスト → ESP32）に流れ、戻るのは `[stat]` の残量行だけです。線路上を流れるのは3種類だけ — `A5 5C` のオーディオフレーム、`A5 5B` の音量フレーム、ASCII の `[stat]` 行です。詳しくは [docs/protocol.md](docs/protocol.md) を参照してください。
 
 ## 主な特徴
 
-- **PSRAM なしの ESP32-WROOM-32 で動きます。** Wi-Fi ラジオなし、デュアルラジオ向けの
-  ヒープ調整なし、PSRAM も不要です。
-- **Opus over UART。** 48 kHz ステレオで約 32 KB/s なら 921600 bps の回線に余裕で
-  収まります。同じ品質の非圧縮 PCM では収まりません。
-- **バッファ残量フィードバックによるペーシング。** ホストは ESP32 の実際の消費レートに
-  合わせて送信レートを変えるので、クロックのずれが音切れにも遅延の増大にもなりません。
-- **ホスト側2系統の音源を自動切替。** AirPlay（`shairport-sync`）と Spotify Connect
-  （`PipeWire`/`PulseAudio` のパイプシンク）を常に両方読み捨てておき、実際に鳴っている
-  ほうを信号エネルギーで選びます。
-- **AirPlay の音量が iPhone のスライダーに追従** します（AVRCP の絶対音量）。再起動を
-  またいで最後の値を保持します。
-- **drop-oldest のリングバッファ** を ESP32 側に搭載。消費者が追いつかなくなったら
-  古い音声から捨て、新しいパケットは捨てません。
-- **自己診断するファームウェア。** 10 秒ごとの `[stat]` 1行で、リング占有率、アンダー
-  ラン、シーケンス欠番、デコードエラー、ピーク/RMS、ヒープを報告します。
-- **設定ファイルなし、フレームワークなし。** `#define` と環境変数が少しだけ。C 約
-  900 行、Arduino スケッチ約 560 行です。
+- **PSRAM なしの ESP32-WROOM-32 で動きます。** Wi-Fi ラジオなし、デュアルラジオ向けのヒープ調整なし、PSRAM も不要です。
+- **Opus over UART。** 48 kHz ステレオで約 32 KB/s なら 921600 bps の回線に余裕で収まります。同じ品質の非圧縮 PCM では収まりません。
+- **バッファ残量フィードバックによるペーシング。** ホストは ESP32 の実際の消費レートに合わせて送信レートを変えるので、クロックのずれが音切れにも遅延の増大にもなりません。
+- **ホスト側2系統の音源を自動切替。** AirPlay（`shairport-sync`）と Spotify Connect（`PipeWire`/`PulseAudio` のパイプシンク）を常に両方読み捨てておき、実際に鳴っているほうを信号エネルギーで選びます。
+- **AirPlay の音量が iPhone のスライダーに追従** します（AVRCP の絶対音量）。再起動をまたいで最後の値を保持します。
+- **drop-oldest のリングバッファ** を ESP32 側に搭載。消費者が追いつかなくなったら古い音声から捨て、新しいパケットは捨てません。
+- **自己診断するファームウェア。** 10 秒ごとの `[stat]` 1行で、リング占有率、アンダーラン、シーケンス欠番、デコードエラー、ピーク/RMS、ヒープを報告します。
+- **設定ファイルなし、フレームワークなし。** `#define` と環境変数が少しだけ。C 約 900 行、Arduino スケッチ約 560 行です。
 
 ## 必要なハードウェア
 
@@ -86,12 +67,7 @@ git clone https://github.com/Chibiaoiro/esp32-uart-a2dp.git
 | スピーカー | A2DP シンクとして動く Bluetooth スピーカーなら何でも（ほぼすべて該当）。 |
 | ホスト | 921600 に対応した UART ドライバの Linux: OpenWrt、Raspberry Pi OS、Debian、Ubuntu など。 |
 
-> **Bluetooth Classic が必須です。** A2DP 音声は BLE ではなく Bluetooth Classic
-> （BR/EDR）を使います。**ESP32-S3、ESP32-S2、ESP32-C3、ESP32-C6 は BLE 専用で、
-> A2DP スピーカーを動かせません**。「ESP32」として売られていても同じです。
-> オリジナルの ESP32（WROOM-32、WROVER、ESP32-WROOM-32E など）は Classic を備えて
-> おり、動作します。BLE Audio（LE Audio / LC3）は別の新しい規格で、現行のスピーカーも
-> これらのチップも、この用途では使っていません。
+> **Bluetooth Classic が必須です。** A2DP 音声は BLE ではなく Bluetooth Classic（BR/EDR）を使います。**ESP32-S3、ESP32-S2、ESP32-C3、ESP32-C6 は BLE 専用で、A2DP スピーカーを動かせません**。「ESP32」として売られていても同じです。オリジナルの ESP32（WROOM-32、WROVER、ESP32-WROOM-32E など）は Classic を備えており、動作します。BLE Audio（LE Audio / LC3）は別の新しい規格で、現行のスピーカーもこれらのチップも、この用途では使っていません。
 
 ## コーデックの経路
 
@@ -103,13 +79,9 @@ git clone https://github.com/Chibiaoiro/esp32-uart-a2dp.git
 ```
 
 - **UART 区間:** Opus、48 kHz ステレオ、20 ms フレーム、256 kbps 目標。
-- **Bluetooth 区間:** スタックがネゴシエートしたとおり。このファームウェアは ESP-IDF
-  内蔵の **SBC** エンコーダを 44.1 kHz で使います。ビットプールは Bluetooth スタックと
-  スピーカーが決めるもので、このプロジェクトが決めるものではありません。
+- **Bluetooth 区間:** スタックがネゴシエートしたとおり。このファームウェアは ESP-IDF 内蔵の **SBC** エンコーダを 44.1 kHz で使います。ビットプールは Bluetooth スタックとスピーカーが決めるもので、このプロジェクトが決めるものではありません。
 
-つまり「256 kbps」はケーブル区間の話で、Bluetooth 音声の話ではありません。Opus は
-フルクオリティのステレオをシリアル線に収め、SBC は既製スピーカーで済ませるための
-コストです。
+つまり「256 kbps」はケーブル区間の話で、Bluetooth 音声の話ではありません。Opus はフルクオリティのステレオをシリアル線に収め、SBC は既製スピーカーで済ませるためのコストです。
 
 ## クイックスタート
 
@@ -127,37 +99,24 @@ mkdir -p /tmp/pcm-run
 ./uartrelay /tmp/pcm-run/pcm.fifo /dev/ttyUSB0 48000
 ```
 
-デーモンは stderr にログを出し、最後の AirPlay 音量を `/tmp/pcm-run/last-vol` に書き、
-シリアルデバイスがない間も動き続けます（読み捨てるので、書き込み側をブロックしません）。
-デバイスを開き直すのは最大でも 1 秒に 2 回です。供給元は `shairport-sync`（32 bit
-ステレオ PCM と `pvol` メタデータ）と PulseAudio/PipeWire のパイプシンク（Spotify）で、
-`shairport-sync.conf` のブロックと `pactl` コマンドは
-[docs/troubleshooting.md](docs/troubleshooting.md#設定) に、OpenWrt 向けのビルドは
-[同じファイルの該当節](docs/troubleshooting.md#openwrt-向けクロスコンパイル) にあります。
+デーモンは stderr にログを出し、最後の AirPlay 音量を `/tmp/pcm-run/last-vol` に書き、シリアルデバイスがない間も動き続けます（読み捨てるので、書き込み側をブロックしません）。デバイスを開き直すのは最大でも 1 秒に 2 回です。供給元は `shairport-sync`（32 bit ステレオ PCM と `pvol` メタデータ）と PulseAudio/PipeWire のパイプシンク（Spotify）で、`shairport-sync.conf` のブロックと `pactl` コマンドは [docs/troubleshooting.md](docs/troubleshooting.md#設定) に、OpenWrt 向けのビルドは [同じファイルの該当節](docs/troubleshooting.md#openwrt-向けクロスコンパイル) にあります。
 
 ### 2. ファームウェアのビルドと書き込み
 
 - Arduino IDE 2.x（または `arduino-cli`）
-- **ESP32 ボードサポート 2.0.17** — 3.x は不可、これは必須条件です。
-  [docs/architecture.md](docs/architecture.md#設計ノート) を参照
+- **ESP32 ボードサポート 2.0.17** — 3.x は不可、これは必須条件です。[docs/architecture.md](docs/architecture.md#設計ノート) を参照
 - [ESP32-A2DP](https://github.com/pschatzmann/ESP32-A2DP) **1.8.12**
 - [arduino-libopus](https://github.com/pschatzmann/arduino-libopus) **1.3.2**
 
-**まずスピーカーのアドレスを設定してください。**
-`firmware/esp32_uart_a2dp/esp32_uart_a2dp.ino`:
+**まずスピーカーのアドレスを設定してください。** `firmware/esp32_uart_a2dp/esp32_uart_a2dp.ino`:
 
 ```c
 static esp_bd_addr_t SPEAKER_ADDR = {0x00, 0x00, 0x00, 0x00, 0x00, 0x00};
 ```
 
-ゼロを自分のスピーカーの Bluetooth アドレスに置き換えます（6 バイト、MSB 先頭。
-`AA:BB:CC:DD:EE:FF` なら `0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF`）。アドレスはスマホの
-Bluetooth 設定か BLE スキャナーアプリで分かります。ペアリングは PIN `0000` と SSP を
-使います。初回はスピーカーをペアリングモードにしてください。
+ゼロを自分のスピーカーの Bluetooth アドレスに置き換えます（6 バイト、MSB 先頭。`AA:BB:CC:DD:EE:FF` なら `0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF`）。アドレスはスマホの Bluetooth 設定か BLE スキャナーアプリで分かります。ペアリングは PIN `0000` と SSP を使います。初回はスピーカーをペアリングモードにしてください。
 
-ビルド設定: ボード **ESP32 Dev Module**、パーティションスキーム
-**Huge APP (3MB No OTA)**、フラッシュサイズ 4 MB、シリアルモニタ **921600** baud。
-`arduino-cli` の場合:
+ビルド設定: ボード **ESP32 Dev Module**、パーティションスキーム **Huge APP (3MB No OTA)**、フラッシュサイズ 4 MB、シリアルモニタ **921600** baud。`arduino-cli` の場合:
 
 ```sh
 arduino-cli compile --fqbn esp32:esp32:esp32:PartitionScheme=huge_app \
@@ -166,13 +125,11 @@ arduino-cli upload -p /dev/ttyUSB0 --fqbn esp32:esp32:esp32:PartitionScheme=huge
   firmware/esp32_uart_a2dp
 ```
 
-リファレンスビルド（コア 2.0.17）ではフラッシュ 1,183,777 バイト（Huge APP
-パーティションの 37 %）、静的 RAM 95,064 バイトを必要とします。
+リファレンスビルド（コア 2.0.17）ではフラッシュ 1,183,777 バイト（Huge APP パーティションの 37 %）、静的 RAM 95,064 バイトを必要とします。
 
 ### 3. UART の配線
 
-ESP32 の UART0（開発ボードの USB ポート）← ホストの USB-UART TX/RX/GND。GND は共通に
-してください。フロー制御はオフのまま。両端とも 921600 bps です。
+ESP32 の UART0（開発ボードの USB ポート）← ホストの USB-UART TX/RX/GND。GND は共通にしてください。フロー制御はオフのまま。両端とも 921600 bps です。
 
 ## 性能
 
@@ -192,11 +149,7 @@ ESP32 の UART0（開発ボードの USB ポート）← ホストの USB-UART T
 | ファームウェアの静的 RAM | 95,064 B（29 %）、スタック/ヒープに 232,616 B を残す *（実測）* |
 | ホストデーモンの CPU/RAM | 未公開（このリポジトリに測定値なし） |
 
-**未測定であり、意図的に主張していないもの:** エンドツーエンドの遅延（経路には
-20 ms の Opus フレーミング、0.15 秒のバースト、部分的に満ちたリングがありますが、
-インパルス応答の測定はありません）、最大連続再生時間、長時間運転時のアンダーラン率、
-ホストの CPU 使用率。ファームウェアは `ur=`/`or=`/`drop=` のカウンタを 10 秒ごとに
-出すので、自分のハードウェアで測れます。
+**未測定であり、意図的に主張していないもの:** エンドツーエンドの遅延（経路には 20 ms の Opus フレーミング、0.15 秒のバースト、部分的に満ちたリングがありますが、インパルス応答の測定はありません）、最大連続再生時間、長時間運転時のアンダーラン率、ホストの CPU 使用率。ファームウェアは `ur=`/`or=`/`drop=` のカウンタを 10 秒ごとに出すので、自分のハードウェアで測れます。
 
 ## ドキュメント
 
@@ -208,10 +161,6 @@ ESP32 の UART0（開発ボードの USB ポート）← ホストの USB-UART T
 
 ## クレジットとライセンス
 
-お世話になっているもの: [shairport-sync](https://github.com/mikebrady/shairport-sync)、
-[Opus](https://opus-codec.org/)、
-[ESP32-A2DP](https://github.com/pschatzmann/ESP32-A2DP)、
-[arduino-libopus](https://github.com/pschatzmann/arduino-libopus)、
-PulseAudio/PipeWire のパイプシンク。
+お世話になっているもの: [shairport-sync](https://github.com/mikebrady/shairport-sync)、[Opus](https://opus-codec.org/)、[ESP32-A2DP](https://github.com/pschatzmann/ESP32-A2DP)、[arduino-libopus](https://github.com/pschatzmann/arduino-libopus)、PulseAudio/PipeWire のパイプシンク。
 
 MIT — [LICENSE](LICENSE) を参照。
