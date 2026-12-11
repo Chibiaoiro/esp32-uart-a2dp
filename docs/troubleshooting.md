@@ -1,10 +1,10 @@
 # 設定とトラブルシューティング
 
-[README](../README.md) にも [architecture.md](architecture.md) / [protocol.md](protocol.md) にも書いていないすべて: 定数と環境変数の完全なリファレンス、OpenWrt 向けクロスビルド、症状別の表、そして現在の制限です。
+[README](../README.md) にも [architecture.md](architecture.md) / [protocol.md](protocol.md) にも書いていないすべて: 定数と環境変数の完全なリファレンス、OpenWrt 向けクロスビルド、症状別の表、そして現在の制限。
 
 ## 設定
 
-設定ファイルはありません。すべてが定数か環境変数です。
+設定ファイルはない。すべてが定数か環境変数。
 
 **ホスト（`host/uartrelay.c`）**
 
@@ -33,11 +33,11 @@
 | `UART_TASK_STACK_BYTES` | 12288 | デコーダタスクのスタック |
 | シリアル | 921600 | UART0 のボーレート、8N1 |
 
-**`[stat]` の `sbc=` にはパッチ済みライブラリが必要です。** 本家の ESP32-A2DP リリースは、スピーカーが `ESP_A2D_AUDIO_CFG_EVT` でネゴシエートした内容を公開しません。`a2dp_neg_*` グローバルを公開するようローカルでパッチしたコピーと、スケッチに定義した `A2DP_NEG_DIAG` があれば、このフィールドは実際の SBC レートとビットプール範囲を報告します。どちらかが欠けると 0 を報告します。パッチ済みライブラリが別のシンボル名を公開している場合は、スケッチ側で合わせてください。
+**`[stat]` の `sbc=` にはパッチ済みライブラリが必要。** 本家の ESP32-A2DP リリースは、スピーカーが `ESP_A2D_AUDIO_CFG_EVT` でネゴシエートした内容を公開しない。`a2dp_neg_*` グローバルを公開するようローカルでパッチしたコピーと、スケッチに定義した `A2DP_NEG_DIAG` があれば、このフィールドは実際の SBC レートとビットプール範囲を報告する。どちらかが欠けると 0 を報告。パッチ済みライブラリが別のシンボル名を公開している場合は、スケッチ側で合わせる。
 
 ### shairport-sync
 
-shairport-sync は 32 bit ステレオ PCM をパイプに流し、音量をメタデータとして報告する必要があります（サンプル自体はスケーリングしない）:
+shairport-sync は 32 bit ステレオ PCM をパイプに流し、音量をメタデータとして報告する必要がある（サンプル自体はスケーリングしない）:
 
 ```conf
 general = {
@@ -57,24 +57,24 @@ metadata = {
 };
 ```
 
-`output_rate` と `output_format` は明示的に固定してください。そうしないと shairport-sync は入力音声の最も深いフォーマットか、あるいは既定値（Classic AirPlay では S16_LE / 44100）を選びます。リレーは 32 bit ステレオフレームを期待しています。`pipe` バックエンドはサンプル間のタイミングを持たない生 PCM を渡すので、クロックはリレーになります。
+`output_rate` と `output_format` は明示的に固定する。そうしないと shairport-sync は入力音声の最も深いフォーマットか、既定値（Classic AirPlay では S16_LE / 44100）を選ぶ。リレーは 32 bit ステレオフレームを期待している。`pipe` バックエンドはサンプル間のタイミングを持たない生 PCM を渡すので、クロックはリレーになる。
 
 ### Spotify
 
-PulseAudio または PipeWire のパイプシンクを、2つ目の FIFO に向けます:
+PulseAudio または PipeWire のパイプシンクを、2つ目の FIFO に向ける:
 
 ```sh
 pactl load-module module-pipe-sink \
   file=/tmp/pcm-run/spotify.fifo format=s16le rate=44100 channels=2
 ```
 
-アプリの出力がブリッジをオーバードライブしそうなら、シンクの音量を制限してください。
+アプリの出力がブリッジをオーバードライブしそうなら、シンクの音量を制限する。
 
 ## OpenWrt 向けクロスコンパイル
 
-OpenWrt ではルーター上に `libopus` が必要です。ビルドホストでデーモンをクロスコンパイルするか、ルーター自身で `gcc` と `opkg` の `libopus-dev` を使ってコンパイルします。
+OpenWrt ではルーター上に `libopus` が必要。ビルドホストでデーモンをクロスコンパイルするか、ルーター自身で `gcc` と `opkg` の `libopus-dev` を使ってコンパイルする。
 
-クロスツールチェーンはどれでも動きます。aarch64 musl 向けの `zig cc` の例は Makefile の先頭にあります:
+クロスツールチェーンはどれでも動く。aarch64 musl 向けの `zig cc` の例は Makefile の先頭にある:
 
 ```sh
 make CC="zig cc -target aarch64-linux-musl" \
@@ -82,39 +82,39 @@ make CC="zig cc -target aarch64-linux-musl" \
      OPUS_LIBS="/path/to/opus/lib/libopus.a -lm"
 ```
 
-できたバイナリを `/usr/bin/uartrelay` に置き、シリアルモジュールを読み込みます:
+できたバイナリを `/usr/bin/uartrelay` に置き、シリアルモジュールを読み込む:
 
 ```sh
 opkg update
 opkg install kmod-usb-serial kmod-usb-serial-cp210x    # CH340: kmod-usb-serial-ch341
 ```
 
-スーパーバイザスクリプトの例は [`integrations/openwrt/start-uart.sh`](../integrations/openwrt/start-uart.sh) にあります。
+スーパーバイザスクリプトの例は [`integrations/openwrt/start-uart.sh`](../integrations/openwrt/start-uart.sh) にある。
 
 ## トラブルシューティング
 
 | 症状 | 考えられる原因 |
 | --- | --- |
-| 音が出ず、`[bt] searching` のまま | `SPEAKER_ADDR` がゼロのまま、スピーカーがペアリングモードでない、または範囲外。スーパーバイザは 15 秒ごとに再試行します。 |
-| 音は出るがノイズまじりで途切れ、リングが 32768 に張り付く | ESP32 コア 3.x でビルドしたファームウェア。2.0.17 を使ってください。 |
-| 音が遅い / 低く聞こえる | A2DP のレート不一致。`[stat]` の `sbc=` を確認し（パッチ済みライブラリと `A2DP_NEG_DIAG` が必要、上記参照）、ホストが 48 kHz にリサンプルしていることを確かめてください。 |
-| リセット直後だけ非常に大きい | ESP32 が音量を忘れています。最初の音量フレームが届くまで `DEFAULT_VOL` を適用します。iPhone のスライダーを一度動かしてください。 |
-| 小さい、または音量が暴れる | AirPlay の音量メタデータがホストに届いていません。`metadata` ブロックと `UARTRELAY_META` を確認してください。 |
-| AirPlay が有効なときだけプツプツする | PCM のアラインメントが定まっていません。stderr の `sample shift` 行を見て、shairport-sync が 48 kHz で `S32_LE` を出しているか確認してください。 |
-| `uartrelay: /dev/ttyUSB0 not available, discarding` | `kmod-usb-serial-cp210x`（または `-ch341`）がない、デバイスパスが違う、ESP32 が挿さっていない、のいずれか。音声はバッファされずに捨てられます。 |
-| リングが満杯まで上がって戻らない | 誰も消費していません。A2DP 接続が切れている（`[stat]` の `bt=`）か、想定と違うスケッチが動いています。 |
-| `opus_encode failed` | ホストの libopus がない / 合っていません。リンクするヘッダーに対してビルドし直してください。 |
+| 音が出ず、`[bt] searching` のまま | `SPEAKER_ADDR` がゼロのまま、スピーカーがペアリングモードでない、または範囲外。スーパーバイザは 15 秒ごとに再試行する。 |
+| 音は出るがノイズまじりで途切れ、リングが 32768 に張り付く | ESP32 コア 3.x でビルドしたファームウェア。2.0.17 を使う。 |
+| 音が遅い / 低く聞こえる | A2DP のレート不一致。`[stat]` の `sbc=` を確認し（パッチ済みライブラリと `A2DP_NEG_DIAG` が必要、上記参照）、ホストが 48 kHz にリサンプルしていることを確かめる。 |
+| リセット直後だけ非常に大きい | ESP32 が音量を忘れている。最初の音量フレームが届くまで `DEFAULT_VOL` を適用する。iPhone のスライダーを一度動かす。 |
+| 小さい、または音量が暴れる | AirPlay の音量メタデータがホストに届いていない。`metadata` ブロックと `UARTRELAY_META` を確認する。 |
+| AirPlay が有効なときだけプツプツする | PCM のアラインメントが定まっていない。stderr の `sample shift` 行を見て、shairport-sync が 48 kHz で `S32_LE` を出しているか確認する。 |
+| `uartrelay: /dev/ttyUSB0 not available, discarding` | `kmod-usb-serial-cp210x`（または `-ch341`）がない、デバイスパスが違う、ESP32 が挿さっていない、のいずれか。音声はバッファされずに捨てられる。 |
+| リングが満杯まで上がって戻らない | 誰も消費していない。A2DP 接続が切れている（`[stat]` の `bt=`）か、想定と違うスケッチが動いている。 |
+| `opus_encode failed` | ホストの libopus がない / 合っていない。リンクするヘッダーに対してビルドし直す。 |
 
 ## 制限と今後の予定
 
 現在の制限:
 
 - Bluetooth 側は **SBC のみ**（内蔵エンコーダ）。aptX、LDAC、AAC はありません。
-- ファームウェアの **48k → 44.1k は線形補間**。安価ですが、帯域制限リサンプラではありません。
+- ファームウェアの **48k → 44.1k は線形補間**。安価だが、帯域制限リサンプラではない。
 - **スピーカー1台**、接続1本、アドレスはコンパイル時に固定。
 - AVRCP は**音量のみ**。スピーカーからの再生 / 一時停止や曲情報は扱いません。
-- ワイヤフォーマットに **CRC なし**。壊れた長さは検出して再同期しますが、壊れたペイロードは検出しません。シーケンスの欠番は数えます。
+- ワイヤフォーマットに **CRC なし**。壊れた長さは検出して再同期するが、壊れたペイロードは検出しない。シーケンスの欠番は数える。
 - **設定ファイルなし** — 定数と環境変数のみ。
-- 動作確認したのは1つのハードウェア構成のみ（ESP32-WROOM-32 + CP2102 アダプタ + 既製 Bluetooth スピーカー1台）。他のスピーカーは独自の SBC パラメータをネゴシエートします。
+- 動作確認したのは1つのハードウェア構成のみ（ESP32-WROOM-32 + CP2102 アダプタ + 既製 Bluetooth スピーカー1台）。他のスピーカーは独自の SBC パラメータをネゴシエートする。
 
 今後の候補: TOML/INI 設定ファイル、ちゃんとしたリサンプラ（soxr / ポリフェーズ）、ネゴシエートしたパラメータの交換（HELLO/CAPABILITIES）、CRC または COBS フレーミング、systemd ユニットと OpenWrt パッケージ、レイテンシ測定ハーネス。
