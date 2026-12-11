@@ -263,17 +263,17 @@ jobs:
           esptool.py --chip esp32 -p /dev/ttyUSB0 -b 921600 write_flash 0x0 esp32_uart_a2dp-merged.bin
           \`\`\`
 
-          **注意: このバイナリの \`SPEAKER_ADDR\` はプレースホルダ \`00:00:00:00:00:00\` のまま。**
-          自分のスピーカーの Bluetooth アドレスを入れてビルドし直さないと、A2DP 接続は成立しない
-          （\`set_auto_reconnect\` が 15 秒ごとに再接続を試み続けるだけになる）。
-          \`firmware/esp32_uart_a2dp/esp32_uart_a2dp.ino\` の
+          **スピーカーのアドレスはビルドし直さずに設定できます。**
+          このバイナリの \`SPEAKER_ADDR\` はプレースホルダ \`00:00:00:00:00:00\` のままですが、
+          書き込みのあと、ホストから一度だけ設定します。
 
-          \`\`\`c
-          static esp_bd_addr_t SPEAKER_ADDR = {0x00, 0x00, 0x00, 0x00, 0x00, 0x00};
+          \`\`\`sh
+          ./uartrelay --set-speaker AA:BB:CC:DD:EE:FF /dev/ttyUSB0
           \`\`\`
 
-          を書き換えて、このワークフロー（Actions → build-release → Run workflow）か
-          \`arduino-cli compile --fqbn ${FQBN} firmware/esp32_uart_a2dp\` でビルドする。
+          ESP32 はアドレスを NVS に保存し、\`[cfg] ok\` を返して再起動します。
+          \`--set-speaker\` はシリアルを直接開くので、uartrelay 稼働中は止めてから実行してください。
+          消すときは \`--clear-speaker\` です。未設定の間は \`[cfg] speaker MAC unset\` を出して待機します。
           配線・ペアリング手順は README を参照。
 
           ## ホストデーモン（uartrelay）
@@ -287,7 +287,7 @@ jobs:
           install -m 0755 uartrelay-linux-arm64 /usr/bin/uartrelay
           \`\`\`
 
-          amd64 版は \`sudo apt install libopus0\` が必要。使い方は README のクイックスタート。
+          amd64 版は \`sudo apt install libopus0\` が必要。使い方は README のセットアップ。
 
           \`SHA256SUMS.txt\` に各ファイルのチェックサム。
 
