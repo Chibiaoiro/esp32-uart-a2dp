@@ -18,7 +18,7 @@ ESP32: parse → Opus decode (48 kHz) → linear resample (44.1 kHz) → 32 KiB 
 
 ## ホスト側の音源と選択
 
-`uartrelay` は2つの FIFO を開き（なければ作成し）、書き込み側を決してブロックしません:
+`uartrelay` は2つの FIFO を開き（なければ作成し）、書き込み側を決してブロックしない:
 
 | 音源 | FIFO | 形式 |
 | --- | --- | --- |
