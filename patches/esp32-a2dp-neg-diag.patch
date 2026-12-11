@@ -1,0 +1,71 @@
+diff --git a/src/BluetoothA2DPSource.cpp b/src/BluetoothA2DPSource.cpp
+index 58a8f70..e67f4ef 100644
+--- a/src/BluetoothA2DPSource.cpp
++++ b/src/BluetoothA2DPSource.cpp
+@@ -39,6 +39,25 @@ enum {
+ 
+ BluetoothA2DPSource *actual_bluetooth_a2dp_source;
+ 
++// PATCH (esp32-uart-a2dp): negotiated SBC diagnostics. The stock
++// library does not expose what the sink negotiated on
++// ESP_A2D_AUDIO_CFG_EVT; publish it in these globals so the sketch
++// (built with -DA2DP_NEG_DIAG) can report it in [stat]. 0 = not
++// negotiated yet. SBC CIE sampling-frequency bits are absent from
++// IDF 4.4 headers; values are the AVDTP CIE encoding.
++#ifndef ESP_A2D_SBC_CIE_SF_16K
++#define ESP_A2D_SBC_CIE_SF_16K (0x8)
++#define ESP_A2D_SBC_CIE_SF_32K (0x4)
++#define ESP_A2D_SBC_CIE_SF_44K (0x2)
++#define ESP_A2D_SBC_CIE_SF_48K (0x1)
++#endif
++extern "C" {
++volatile int a2dp_neg_codec_type = 0;
++volatile int a2dp_neg_sample_rate = 0;
++volatile int a2dp_neg_min_bitpool = 0;
++volatile int a2dp_neg_max_bitpool = 0;
++}
++
+ extern "C" void ccall_a2d_app_heart_beat(TIMER_ARG_TYPE arg) {
+   if (actual_bluetooth_a2dp_source)
+     actual_bluetooth_a2dp_source->a2d_app_heart_beat(arg);
+@@ -672,6 +691,40 @@ void BluetoothA2DPSource::process_user_state_callbacks(uint16_t event,
+         audio_state = a2d->audio_stat.state;
+       }
+       break;
++
++    case ESP_A2D_AUDIO_CFG_EVT: {
++      // PATCH (esp32-uart-a2dp): record + log the negotiated codec
++      // config (see globals at top of file).
++      a2d = (esp_a2d_cb_param_t *)(param);
++      a2dp_neg_codec_type = (int)a2d->audio_cfg.mcc.type;
++      a2dp_neg_sample_rate = 0;
++      a2dp_neg_min_bitpool = 0;
++      a2dp_neg_max_bitpool = 0;
++      if (a2d->audio_cfg.mcc.type == ESP_A2D_MCT_SBC) {
++#if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(5, 5, 0)
++        uint8_t sf = a2d->audio_cfg.mcc.cie.sbc_info.samp_freq;
++        a2dp_neg_min_bitpool = a2d->audio_cfg.mcc.cie.sbc_info.min_bitpool;
++        a2dp_neg_max_bitpool = a2d->audio_cfg.mcc.cie.sbc_info.max_bitpool;
++#else
++        uint8_t sf = (uint8_t)(a2d->audio_cfg.mcc.cie.sbc[0] >> 4);
++        a2dp_neg_min_bitpool = a2d->audio_cfg.mcc.cie.sbc[2];
++        a2dp_neg_max_bitpool = a2d->audio_cfg.mcc.cie.sbc[3];
++#endif
++        if (sf & ESP_A2D_SBC_CIE_SF_16K)
++          a2dp_neg_sample_rate = 16000;
++        else if (sf & ESP_A2D_SBC_CIE_SF_32K)
++          a2dp_neg_sample_rate = 32000;
++        else if (sf & ESP_A2D_SBC_CIE_SF_44K)
++          a2dp_neg_sample_rate = 44100;
++        else if (sf & ESP_A2D_SBC_CIE_SF_48K)
++          a2dp_neg_sample_rate = 48000;
++      }
++      ESP_LOGI(BT_AV_TAG,
++               "[diag] A2D audio cfg codec=%d rate=%d bitpool=%d-%d",
++               (int)a2dp_neg_codec_type, (int)a2dp_neg_sample_rate,
++               (int)a2dp_neg_min_bitpool, (int)a2dp_neg_max_bitpool);
++      break;
++    }
+   }
+ }
+ 

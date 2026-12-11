@@ -152,11 +152,19 @@ jobs:
           git clone --quiet --depth 1 --branch "${OPUS_LIB_TAG}" \
             https://github.com/pschatzmann/arduino-libopus.git "$libs/libopus"
 
+          # Local patches against the pinned ESP32-A2DP tag (see patches/).
+          # git apply fails the build if a patch no longer applies cleanly.
+          git -C "$libs/ESP32-A2DP" apply \
+            "$GITHUB_WORKSPACE/patches/esp32-a2dp-volume-echo.patch"
+          git -C "$libs/ESP32-A2DP" apply \
+            "$GITHUB_WORKSPACE/patches/esp32-a2dp-neg-diag.patch"
+
       - name: Compile firmware
         run: |
           set -euo pipefail
           arduino-cli compile \
             --fqbn "${FQBN}" \
+            --build-property compiler.cpp.extra_flags=-DA2DP_NEG_DIAG \
             --warnings default \
             --output-dir dist-fw \
             "${SKETCH_DIR}"

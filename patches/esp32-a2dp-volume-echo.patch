@@ -1,0 +1,17 @@
+diff --git a/src/BluetoothA2DPSource.cpp b/src/BluetoothA2DPSource.cpp
+index 37934f0..58a8f70 100644
+--- a/src/BluetoothA2DPSource.cpp
++++ b/src/BluetoothA2DPSource.cpp
+@@ -1032,8 +1032,10 @@ void BluetoothA2DPSource::bt_av_notify_evt_handler(
+       // limit the value to 127
+       uint8_t new_volume = std::min((int)event_parameter->volume, 0x7f);
+       ESP_LOGI(BT_RC_CT_TAG, "Set absolute volume: volume %d", new_volume);
+-      esp_avrc_ct_send_set_absolute_volume_cmd(APP_RC_CT_TL_RN_VOLUME_CHANGE,
+-                                               new_volume);
++      // PATCH (esp32-uart-a2dp): do NOT echo the speaker's volume back
++      // as a SetAbsoluteVolume command. The bridge firmware is the
++      // sole sender of absolute-volume commands; the library echo
++      // made two senders fight over the speaker's volume.
+       set_volume(new_volume);
+       bt_av_volume_changed();
+       break;
