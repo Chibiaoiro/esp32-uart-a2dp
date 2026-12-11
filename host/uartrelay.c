@@ -288,6 +288,7 @@ static int g_shift = 0;
 static int g_pending_shift = -1;
 static int g_pending_count = 0;
 static int g_locked = 0;
+static int g_silent_blocks = 0;  // consecutive near-silent blocks
 
 // resampler state (input rate -> 48k linear interpolation)
 static int16_t g_prev_l = 0, g_prev_r = 0;
@@ -489,6 +490,7 @@ static void stream_reset(void) {
   g_pending_shift = -1;
   g_pending_count = 0;
   g_locked = 0;  // re-detect the alignment quickly on a new stream
+  g_silent_blocks = 0;
   pace_reset();  // fresh stream may prebuffer the ESP32 ring
   // Restart the encoder so the decoder gets a clean stream start.
   if (g_opus) opus_encoder_ctl(g_opus, OPUS_RESET_STATE);
@@ -724,16 +726,25 @@ static int process_airplay_block(const uint8_t *pcm) {
   //   A: word == (int16)word for ~all samples       -> shift 0
   //   C: low half of every word is exactly zero     -> shift 16
   //   B: top byte is the sign extension of bit 23   -> shift 8
-  // Silent blocks do not vote (zeros fit every layout), and a
-  // block that fits nothing keeps the current shift. Two
-  // consecutive agreeing blocks switch the extraction.
+  // Fits are counted over BOTH channels (1024 samples).
+  //
+  // v9.2 hysteresis: these fits overlap on quiet material (A
+  // always fits B; tiny B samples also fit A), so a priority-only
+  // pick flaps mid-session and every wrong extraction is a burst
+  // of static. The alignment is a per-session property, so once
+  // locked we NEVER switch while the current shift still fits
+  // the block — ambiguous quiet blocks keep the locked shift by
+  // construction. A locked switch requires the current fit to
+  // collapse plus 8 consecutive unanimous blocks (~85 ms) for
+  // the new shift. A >=1 s silence gap (pause/track boundary)
+  // unlocks, and re-detection then takes 2 blocks as before.
+  // Silent blocks never vote (zeros fit every layout).
   {
     int fit_a = 0, fit_b = 0, fit_c = 0, nonzero = 0;
-    for (int j = 0; j < 512; j++) {
-      uint32_t uw = (uint32_t)pcm[j * 8 + 0] |
-                    ((uint32_t)pcm[j * 8 + 1] << 8) |
-                    ((uint32_t)pcm[j * 8 + 2] << 16) |
-                    ((uint32_t)pcm[j * 8 + 3] << 24);
+    for (int j = 0; j < 1024; j++) {
+      const uint8_t *p = pcm + j * 4;
+      uint32_t uw = (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
+                    ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
       int32_t w = (int32_t)uw;
       if (w != 0) nonzero++;
       if (w == (int32_t)(int16_t)w) fit_a++;
@@ -741,33 +752,53 @@ static int process_airplay_block(const uint8_t *pcm) {
       int32_t top = w >> 24;
       if (top == ((w & 0x800000) ? -1 : 0)) fit_b++;
     }
-    int det = -1;
-    if (nonzero >= 64) {
-      if (fit_a >= 507)
-        det = 0;
-      else if (fit_c >= 507)
-        det = 16;
-      else if (fit_b >= 507)
-        det = 8;
-    }
-    if (det < 0 || det == g_shift) {
-      g_pending_shift = -1;
-      g_pending_count = 0;
-    } else {
-      if (det == g_pending_shift)
-        g_pending_count++;
-      else {
-        g_pending_shift = det;
-        g_pending_count = 1;
-      }
-      if (g_pending_count >= 2) {
-        fprintf(stderr,
-                "uartrelay: sample shift %d -> %d (fit a=%d b=%d c=%d)\n",
-                g_shift, det, fit_a, fit_b, fit_c);
-        g_shift = det;
-        g_locked = 1;
+    const int FIT_MIN = 1014;  // of 1024, both channels
+    int fit_cur = g_shift == 0 ? fit_a : g_shift == 8 ? fit_b : fit_c;
+    if (nonzero < 32) {
+      // Near-silent: no vote. A long gap unlocks for re-detect.
+      if (++g_silent_blocks >= 94 && g_locked) {  // ~1 s at 48 kHz
+        g_locked = 0;
         g_pending_shift = -1;
         g_pending_count = 0;
+        fprintf(stderr, "uartrelay: alignment unlocked (silence)\n");
+      }
+    } else {
+      g_silent_blocks = 0;
+      int det = -1;
+      if (nonzero >= 128) {
+        if (fit_a >= FIT_MIN)
+          det = 0;
+        else if (fit_c >= FIT_MIN)
+          det = 16;
+        else if (fit_b >= FIT_MIN)
+          det = 8;
+      }
+      if (det < 0 || det == g_shift) {
+        if (det == g_shift) g_locked = 1;  // unanimous: (re)lock
+        g_pending_shift = -1;
+        g_pending_count = 0;
+      } else if (g_locked && fit_cur >= FIT_MIN) {
+        // Ambiguous quiet block: current shift still fits, so
+        // the priority pick is not evidence of a format change.
+        g_pending_shift = -1;
+        g_pending_count = 0;
+      } else {
+        if (det == g_pending_shift)
+          g_pending_count++;
+        else {
+          g_pending_shift = det;
+          g_pending_count = 1;
+        }
+        int need = g_locked ? 8 : 2;
+        if (g_pending_count >= need) {
+          fprintf(stderr,
+                  "uartrelay: sample shift %d -> %d (fit a=%d b=%d c=%d)\n",
+                  g_shift, det, fit_a, fit_b, fit_c);
+          g_shift = det;
+          g_locked = 1;
+          g_pending_shift = -1;
+          g_pending_count = 0;
+        }
       }
     }
   }
@@ -950,7 +981,7 @@ int main(int argc, char **argv) {
   opus_encoder_ctl(g_opus, OPUS_SET_BITRATE(OPUS_BITRATE));
 
   fprintf(stderr,
-          "uartrelay 9.1: airplay %s + spotify %s -> %s @921600 "
+          "uartrelay 9.2: airplay %s + spotify %s -> %s @921600 "
           "(dual-source opus 48k %dkbps, level-paced)\n",
           g_src[SRC_AIRPLAY].path, g_src[SRC_SPOTIFY].path, dev,
           OPUS_BITRATE / 1000);
