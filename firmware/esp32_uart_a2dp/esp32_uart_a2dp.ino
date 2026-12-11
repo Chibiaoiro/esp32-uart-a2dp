@@ -30,12 +30,22 @@
  *   - A board with Bluetooth Classic (BR/EDR) and A2DP: ESP32-WROOM-32.
  *     BLE-only parts (ESP32-S3, S2, C3, C6) cannot drive an A2DP speaker.
  *
+ * Speaker address:
+ *   Resolved once at boot: a valid MAC in NVS (namespace "uart_a2dp", key
+ *   "spk_mac") first, then the compile-time SPEAKER_ADDR below. A prebuilt
+ *   .bin is therefore usable as-is: the host sends the A5 5D command
+ *   (`uartrelay --set-speaker AA:BB:CC:DD:EE:FF /dev/ttyUSB0`), the sketch
+ *   stores the address and restarts. With neither set it stays idle in the
+ *   listening state instead of hunting for 00:00:00:00:00:00.
+ *
  * Before flashing:
- *   1. Put your speaker's Bluetooth address into SPEAKER_ADDR below.
+ *   1. Optionally put your speaker's Bluetooth address into SPEAKER_ADDR
+ *      below; it is only the fallback when NVS holds nothing.
  *   2. Select "ESP32 Dev Module", partition scheme "Huge APP (3MB No OTA)".
  *   3. Open the serial monitor at 921600 baud to see the [stat] lines.
  */
 #include "BluetoothA2DPSource.h"
+#include <Preferences.h>
 #include <esp_heap_caps.h>
 #include <esp_system.h>
 #include "esp_avrc_api.h"
@@ -87,13 +97,74 @@ static volatile uint32_t stat_opus_err = 0;
 // under the speaker's idle hiss. Pass the PCM through untouched
 // and let the speaker / AirPlay own the volume instead.
 static A2DPNoVolumeControl no_volume_control;
-// ---- SET YOUR SPEAKER ------------------------------------------------
+// ---- SET YOUR SPEAKER (fallback only) --------------------------------
 // Bluetooth address of the A2DP sink (the speaker), six bytes, MSB first.
 // Find it in your phone's Bluetooth settings or with a scanner such as
 // "nRF Connect"; format it as 0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF.
-// The all-zero placeholder below is NOT a working address: set it before
-// flashing, or the sketch will spend its time searching for a speaker.
+// This is the compile-time fallback: an address stored in NVS (set at
+// runtime by the A5 5D command) wins over it, and the all-zero placeholder
+// below simply means "no fallback".
 static esp_bd_addr_t SPEAKER_ADDR = {0x00, 0x00, 0x00, 0x00, 0x00, 0x00};
+
+// ---- speaker address: NVS override, configurable over the UART ---------
+// Resolution order on boot (see setup()):
+//   1. a non-zero 6-byte MAC in NVS -> use it;
+//   2. else a non-zero compile-time SPEAKER_ADDR -> use it;
+//   3. else stay idle: no A2DP stack, no connection attempt to 00:..:00,
+//      just the UART parser waiting for the A5 5D command.
+// The command is latched by the uart task and applied in loop(), which
+// does the flash write, acknowledges on the same serial line and restarts,
+// so the parser itself never blocks on NVS.
+#define CFG_NS "uart_a2dp"
+#define CFG_KEY_MAC "spk_mac"
+#define FRAME_TYPE_CFG 0x5D  // host -> device: 0xA5 0x5D + 6 MAC bytes
+                             // + XOR of those 6 (so line noise cannot
+                             // store a random address)
+static esp_bd_addr_t g_speaker_addr = {0x00, 0x00, 0x00, 0x00, 0x00, 0x00};
+static bool g_speaker_configured = false;
+static const char *g_speaker_src = "unset";
+static volatile bool g_cfg_pending = false;
+static uint8_t g_cfg_mac[6] = {0x00, 0x00, 0x00, 0x00, 0x00, 0x00};
+
+static bool mac_is_zero(const uint8_t *m) {
+  for (int i = 0; i < 6; i++)
+    if (m[i]) return false;
+  return true;
+}
+static void mac_to_str(const uint8_t *m, char out[18]) {
+  snprintf(out, 18, "%02X:%02X:%02X:%02X:%02X:%02X", m[0], m[1], m[2], m[3],
+           m[4], m[5]);
+}
+// true only for a stored, 6-byte, non-zero address.
+static bool nvs_load_speaker(esp_bd_addr_t out) {
+  Preferences p;
+  if (!p.begin(CFG_NS, true)) return false;  // read-only: never creates
+  bool ok = false;
+  if (p.getBytesLength(CFG_KEY_MAC) == 6) {
+    uint8_t tmp[6];
+    if (p.getBytes(CFG_KEY_MAC, tmp, sizeof(tmp)) == 6 && !mac_is_zero(tmp)) {
+      memcpy(out, tmp, 6);
+      ok = true;
+    }
+  }
+  p.end();
+  return ok;
+}
+static bool nvs_save_speaker(const uint8_t *m) {
+  Preferences p;
+  if (!p.begin(CFG_NS, false)) return false;
+  size_t n = p.putBytes(CFG_KEY_MAC, m, 6);
+  p.end();
+  return n == 6;
+}
+static bool nvs_clear_speaker() {
+  Preferences p;
+  if (!p.begin(CFG_NS, false)) return false;
+  bool ok = p.remove(CFG_KEY_MAC);
+  p.end();
+  return ok;
+}
+
 static volatile bool bt_connected = false;
 static volatile esp_a2d_connection_state_t bt_conn_state =
     ESP_A2D_CONNECTION_STATE_DISCONNECTED;
@@ -317,8 +388,10 @@ static void uart_task(void *param) {
   static uint8_t inb[1024];
   static uint8_t pkt[1275];        // one Opus packet (max 1275 B)
   static int16_t pcmout[960 * 2];  // one decoded 20 ms frame, 48 kHz stereo
-  int state = 0;  // 0 hunt A5, 1 expect 5C(audio)/5B(volume),
-                  // 2 seq, 3 len lo, 4 len hi, 5 payload, 6 volume byte
+  int state = 0;  // 0 hunt A5, 1 expect 5C(audio)/5B(volume)/5D(cfg),
+                  // 2 seq, 3 len lo, 4 len hi, 5 payload, 6 volume byte,
+                  // 7 speaker-MAC bytes + checksum
+  size_t cfgpos = 0;
   size_t fpos = 0;
   size_t plen = 0;
   uint8_t last_seq = 0;
@@ -344,6 +417,9 @@ static void uart_task(void *param) {
             state = 2;
           } else if (b == 0x5B) {
             state = 6;  // volume frame: one byte follows
+          } else if (b == FRAME_TYPE_CFG) {
+            cfgpos = 0;  // speaker config: six address bytes follow
+            state = 7;
           } else if (b == 0xA5) {
             state = 1;
           } else {
@@ -359,6 +435,21 @@ static void uart_task(void *param) {
           state = 0;
           break;
         }
+        case 7:
+          if (cfgpos < 6) {
+            g_cfg_mac[cfgpos++] = b;
+          } else {
+            // checksum byte: XOR of the six address bytes
+            uint8_t x = 0;
+            for (int i = 0; i < 6; i++) x ^= g_cfg_mac[i];
+            if (x == b) {
+              g_cfg_pending = true;  // applied in loop(): NVS, ACK, restart
+            } else {
+              Serial.println("[cfg] err bad checksum, ignored");
+            }
+            state = 0;
+          }
+          break;
         case 2:
           if (have_seq && b != (uint8_t)(last_seq + 1)) stat_seq_gaps++;
           last_seq = b;
@@ -421,7 +512,7 @@ void on_conn(esp_a2d_connection_state_t state, void *obj) {
   if (bt_connected) {
     rb_reset();
     rs_reset();
-    a2dp_source.set_auto_reconnect(SPEAKER_ADDR, 1000);
+    a2dp_source.set_auto_reconnect(g_speaker_addr, 1000);
     // The loop sender re-applies the last AirPlay volume once the
     // AVRCP session is up. If no volume frame has arrived this
     // boot, fall back to DEFAULT_VOL so the amp is never left at
@@ -440,6 +531,7 @@ void on_audio(esp_a2d_audio_state_t state, void *obj) {
 }
 
 static void bt_supervisor() {
+  if (!g_speaker_configured) return;  // idle until configured over the UART
   uint32_t now = millis();
   if (now - bt_start_ms < 15000) return;
   if (bt_conn_state != ESP_A2D_CONNECTION_STATE_DISCONNECTED) return;
@@ -447,7 +539,7 @@ static void bt_supervisor() {
   bt_last_attempt_ms = now;
   bt_attempt_count++;
   Serial.printf("[bt] supervisor retry #%u\n", (unsigned)bt_attempt_count);
-  a2dp_source.connect_to(SPEAKER_ADDR);
+  a2dp_source.connect_to(g_speaker_addr);
 }
 
 void setup() {
@@ -459,29 +551,50 @@ void setup() {
   Serial.printf("[boot] reset reason=%d freeHeap=%u\n",
                 (int)esp_reset_reason(), (unsigned)ESP.getFreeHeap());
 
-  // Bluetooth FIRST on a clean heap: this order is what makes the link
-  // reliable on this board.
-  a2dp_source.set_local_name("A2DP-Bridge");
-  a2dp_source.set_on_connection_state_changed(on_conn);
-  a2dp_source.set_on_audio_state_changed(on_audio);
-  a2dp_source.set_auto_reconnect(SPEAKER_ADDR, 1000);
-  a2dp_source.set_pin_code("0000", ESP_BT_PIN_TYPE_FIXED);
-  a2dp_source.set_ssp_enabled(true);
-  a2dp_source.set_volume_control(&no_volume_control);
-  // Legacy internal SBC encoder (44.1 kHz): no add_encoder() call, the
-  // data callback feeds the stack directly.
-  Serial.println("[bt] legacy SBC encoder (44.1k)");
-  a2dp_source.start_raw(a2dp_data_cb);
-  bt_start_ms = millis();
-  Serial.println("[bt] started, waiting for connection...");
+  // Speaker address: NVS first, compile-time SPEAKER_ADDR second.
+  if (nvs_load_speaker(g_speaker_addr)) {
+    g_speaker_configured = true;
+    g_speaker_src = "nvs";
+  } else if (!mac_is_zero(SPEAKER_ADDR)) {
+    memcpy(g_speaker_addr, SPEAKER_ADDR, 6);
+    g_speaker_configured = true;
+    g_speaker_src = "compile-time";
+  }
+  if (g_speaker_configured) {
+    char ms[18];
+    mac_to_str(g_speaker_addr, ms);
+    Serial.printf("[cfg] speaker=%s source=%s\n", ms, g_speaker_src);
+  } else {
+    Serial.println("[cfg] speaker MAC unset: idle until configured");
+    Serial.println("[cfg]   from host: uartrelay --set-speaker AA:BB:CC:DD:EE:FF /dev/ttyUSB0");
+  }
 
-  {
+  // Bluetooth FIRST on a clean heap: this order is what makes the link
+  // reliable on this board. With no address there is nothing to connect
+  // to, so the stack is not started at all and the device just listens.
+  if (g_speaker_configured) {
+    a2dp_source.set_local_name("A2DP-Bridge");
+    a2dp_source.set_on_connection_state_changed(on_conn);
+    a2dp_source.set_on_audio_state_changed(on_audio);
+    a2dp_source.set_auto_reconnect(g_speaker_addr, 1000);
+    a2dp_source.set_pin_code("0000", ESP_BT_PIN_TYPE_FIXED);
+    a2dp_source.set_ssp_enabled(true);
+    a2dp_source.set_volume_control(&no_volume_control);
+    // Legacy internal SBC encoder (44.1 kHz): no add_encoder() call, the
+    // data callback feeds the stack directly.
+    Serial.println("[bt] legacy SBC encoder (44.1k)");
+    a2dp_source.start_raw(a2dp_data_cb);
+    bt_start_ms = millis();
+    Serial.println("[bt] started, waiting for connection...");
+
     uint32_t tw = millis();
     while (!bt_connected && millis() - tw < 35000) delay(250);
     Serial.printf("[bt] %s after %lu ms, freeHeap=%u\n",
                   bt_connected ? "connected" : "not connected yet, continuing",
                   (unsigned long)(millis() - tw),
                   (unsigned)ESP.getFreeHeap());
+  } else {
+    Serial.println("[bt] not started (speaker MAC unset)");
   }
 
   // Opus decoder after BT has settled (heap is at its steady level now).
@@ -508,6 +621,32 @@ void setup() {
 }
 
 void loop() {
+  // Speaker MAC command (A5 5D + 6 bytes) latched by the uart task:
+  // persist it, acknowledge on the same serial line, then restart so the
+  // whole Bluetooth setup runs against the new address. All-zero clears
+  // the NVS entry, which falls the device back to the compile-time value.
+  if (g_cfg_pending) {
+    g_cfg_pending = false;
+    uint8_t mac[6];
+    memcpy(mac, g_cfg_mac, sizeof(mac));
+    bool nonzero = !mac_is_zero(mac);
+    bool ok = nonzero ? nvs_save_speaker(mac) : nvs_clear_speaker();
+    if (ok) {
+      if (nonzero) {
+        char ms[18];
+        mac_to_str(mac, ms);
+        Serial.printf("[cfg] ok speaker=%s source=nvs restarting\n", ms);
+      } else {
+        Serial.println("[cfg] ok speaker=cleared restarting");
+      }
+      Serial.flush();
+      delay(50);
+      ESP.restart();
+    } else {
+      Serial.println("[cfg] err nvs write failed");
+      Serial.flush();
+    }
+  }
   bt_supervisor();
   if (bt_connected && g_speaker_vol >= 0 &&
       g_speaker_vol != g_sent_vol &&
@@ -533,7 +672,8 @@ void loop() {
                   "peak=%u drms=%u dzcr=%u cbrms=%u cbzcr=%u heap=%u stackfree=%u att=%u vol=%d up=%lus "
                   "opus=%lu oerr=%lu sbc=%dhz/%d-%dbp "
                   "cblen=%ld(%ld-%ld) cbn=%lu cbtot=%lu\n",
-                  bt_connected ? "connected" : "searching",
+                  !g_speaker_configured ? "unset"
+                                       : (bt_connected ? "connected" : "searching"),
                   (unsigned)rb_available(), (unsigned)RING_SIZE,
                   (unsigned)ring_min, (unsigned)ring_max,
                   (unsigned long)stat_frames_ok,

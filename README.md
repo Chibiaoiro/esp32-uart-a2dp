@@ -84,6 +84,7 @@ AirPlay と Spotify の入力をホスト側で監視し、音声の状態に応
 - ESP32 から Bluetooth Classic / A2DP での音声出力
 - AirPlay と PipeWire / PulseAudio 経由の Spotify を入力として扱うこと
 - リングバッファの状態をホストへ返し、送信ペースを調整する仕組み
+- スピーカーのアドレスを ESP32 の NVS に保存し、シリアルから設定する仕組み（ビルドし直さずに済む）
 
 以下の項目は、現時点で十分な測定ができていません。
 
@@ -129,6 +130,8 @@ mkdir -p /tmp/pcm-run
 ./uartrelay /tmp/pcm-run/pcm.fifo /dev/ttyUSB0 48000
 ```
 
+スピーカーのアドレスの設定は、同じ `uartrelay` の `--set-speaker` / `--clear-speaker` で行います（次のファームウェアの節）。
+
 `shairport-sync` の設定例や PipeWire / PulseAudio のパイプシンク、OpenWrt 向けのビルドについては [docs/troubleshooting.md](docs/troubleshooting.md) にまとめています。
 
 ### ファームウェア
@@ -140,13 +143,27 @@ mkdir -p /tmp/pcm-run
 - ESP32-A2DP 1.8.12
 - arduino-libopus 1.3.2
 
-**Bluetooth スピーカーの**アドレスを、次のファイル内の `SPEAKER_ADDR` に設定します。
+スピーカーの Bluetooth アドレスは、次のどちらかで設定します。
+
+**書き込んだあと、シリアルから設定する（ビルド不要）**
+
+書き込みが終わったら、ホスト側から次を実行します。
+
+```sh
+./uartrelay --set-speaker AA:BB:CC:DD:EE:FF /dev/ttyUSB0
+```
+
+ESP32 はそのアドレスを NVS に保存して再起動し、次からはそのスピーカーへ接続します。Releases の `.bin` はこの方法で設定できます。`--set-speaker` はシリアルを直接開くので、`uartrelay` を動かしているときは一度止めてから実行します。設定を消すときは `--clear-speaker` です。
+
+**ソースの `SPEAKER_ADDR` に書く（コンパイル時のフォールバック）**
 
 ```c
 static esp_bd_addr_t SPEAKER_ADDR = {0x00, 0x00, 0x00, 0x00, 0x00, 0x00};
 ```
 
-ファイルは `firmware/esp32_uart_a2dp/esp32_uart_a2dp.ino` です。ゼロの部分を自分のスピーカーの Bluetooth アドレス（6 バイト、MSB 先頭）に置き換えます。
+ファイルは `firmware/esp32_uart_a2dp/esp32_uart_a2dp.ino` です。ゼロの部分を自分のスピーカーの Bluetooth アドレス（6 バイト、MSB 先頭）に置き換えます。この定数は NVS に値がないときだけ使われるので、位置づけは「初期値」です。
+
+どちらも設定されていない場合、ESP32 は A2DP を起動せずに待機し、シリアルへ `[cfg] speaker MAC unset` を出します（`[stat]` の `bt=` は `unset`）。
 
 その後、ボード **ESP32 Dev Module**、パーティションスキーム **Huge APP**（`PartitionScheme=huge_app`）を選択してビルド・書き込みを行います。`arduino-cli` の場合は、例えば次のとおりです。
 
@@ -159,7 +176,7 @@ arduino-cli upload -p /dev/ttyUSB0 \
 
 詳細なコマンドと設定、つまずきやすい点は [docs/troubleshooting.md](docs/troubleshooting.md) を参照してください。
 
-ビルド済みの `uartrelay`（Linux amd64 / arm64）とファームウェアの `.bin` は [Releases](https://github.com/Chibiaoiro/esp32-uart-a2dp/releases) に置いています。ただしファームウェアの `SPEAKER_ADDR` はプレースホルダのままなので、自分のスピーカーのアドレスを入れてビルドし直す必要があります。
+ビルド済みの `uartrelay`（Linux amd64 / arm64）とファームウェアの `.bin` は [Releases](https://github.com/Chibiaoiro/esp32-uart-a2dp/releases) に置いています。リリースのファームウェアは `SPEAKER_ADDR` がプレースホルダのままですが、書き込んだあとに `./uartrelay --set-speaker <スピーカーのアドレス> /dev/ttyUSB0` で設定すれば、そのまま使えます。
 
 ### 配線
 
