@@ -218,7 +218,7 @@ cblen=512(512-512) cbn=80000 cbtot=40960000
 | `att=` | supervisor connection attempts · `vol=` last volume applied |
 | `up=` | uptime, seconds |
 | `opus=` / `oerr=` | Opus frames decoded / decode errors |
-| `sbc=` | negotiated SBC rate and bitpool range, **only with the optional diagnostic patch** (see README) |
+| `sbc=` | negotiated SBC rate and bitpool range, **only with a patched library and `A2DP_NEG_DIAG`** (see [troubleshooting.md](troubleshooting.md#configuration)) |
 | `cblen=` | last callback request, with min–max since the previous line |
 | `cbn=` / `cbtot=` | data-callback calls / total bytes requested |
 
