@@ -37,6 +37,8 @@ env:
   A2DP_TAG: v1.8.12
   OPUS_LIB_TAG: v1.3.2
   OPUS_TARBALL: https://github.com/xiph/opus/releases/download/v1.5.2/opus-1.5.2.tar.gz
+  OPUS_SHA256: 65c1d2f78b9f2fb20082c38cbe47c951ad5839345876e46941612ee87f9a7ce1
+  ZIG_SHA256: d45312e61ebcc48032b77bc4cf7fd6915c11fa16e4aad116b66c9468211230ea
   SKETCH_DIR: firmware/esp32_uart_a2dp
 
 jobs:
@@ -75,6 +77,7 @@ jobs:
           zig_dir="/tmp/zig-linux-x86_64-${zig_version}"
           curl -fsSL -o /tmp/zig.tar.xz \
             "https://ziglang.org/download/${zig_version}/zig-linux-x86_64-${zig_version}.tar.xz"
+          echo "${ZIG_SHA256}  /tmp/zig.tar.xz" | sha256sum -c -
           tar -C /tmp -xf /tmp/zig.tar.xz
           zig="${zig_dir}/zig"
           target=aarch64-linux-musl
@@ -82,6 +85,7 @@ jobs:
           # Static libopus for the cross target. zig cc supplies the musl libc,
           # so the result needs nothing from the router beyond the kernel.
           curl -fsSL -o /tmp/opus.tar.gz "${OPUS_TARBALL}"
+          echo "${OPUS_SHA256}  /tmp/opus.tar.gz" | sha256sum -c -
           tar -C /tmp -xf /tmp/opus.tar.gz
           build_opus() {
             (
