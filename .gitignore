@@ -1,0 +1,12 @@
+# build output
+uartrelay
+*.o
+*.elf
+*.bin
+*.map
+build/
+.arduino/
+
+# editor / OS
+.DS_Store
+*.swp
