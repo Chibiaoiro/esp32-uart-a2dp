@@ -219,4 +219,8 @@ ESP32 の UART とホスト側 USB-UART を接続します。TX、RX、GND を�
 
 ## クレジット
 
-このプロジェクトは、shairport-sync、Opus、ESP32-A2DP、arduino-libopus、PulseAudio / PipeWire などを利用しています。各ソフトウェアのライセンスと利用条件は、それぞれの配布元を確認してください。
+このプロジェクトは、shairport-sync（MIT）、Opus / arduino-libopus（BSD-3-Clause）、ESP32-A2DP（Apache-2.0）、PulseAudio / PipeWire などを利用しています。各ソフトウェアのライセンスと利用条件は、それぞれの配布元を確認してください。
+
+## 関連プロジェクト
+
+ホスト側の実例として、SoftBank Air Terminal 5 (CKB01) を OpenWrt 化して常時稼働サーバーにする [openwrt-ckb01](https://github.com/Chibiaoiro/openwrt-ckb01) と組み合わせて使っています。

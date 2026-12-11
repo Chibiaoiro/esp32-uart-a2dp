@@ -20,7 +20,7 @@
  * to DEFAULT_VOL so it never sits at a stale level from before the reset.
  *
  * Build requirements (not optional):
- *   - Arduino ESP32 core 2.0.17 (ESP-IDF 4.4). See README "Engineering notes":
+ *   - Arduino ESP32 core 2.0.17 (ESP-IDF 4.4). See docs/architecture.md:
  *     on core 3.x the legacy internal SBC encoder consumed only ~68 % of
  *     44.1 kHz stereo production and the ring stayed pinned full.
  *   - ESP32-A2DP 1.8.12 (pschatzmann)
@@ -57,8 +57,9 @@ BluetoothA2DPSource a2dp_source;
 // The stock ESP32-A2DP release does not expose what the speaker negotiated
 // on ESP_A2D_AUDIO_CFG_EVT. A locally patched copy can publish it in these
 // globals; define A2DP_NEG_DIAG for such a build. Without the define the
-// fields simply report 0 (see README "Engineering notes"). If your patched
-// library exports different symbol names, adjust them here.
+// fields simply report 0. The CI build applies patches/ (volume-echo
+// removal + this diagnostic) to the pinned ESP32-A2DP tag and defines
+// A2DP_NEG_DIAG; a local build needs the same patch for real values.
 #ifdef A2DP_NEG_DIAG
 extern "C" {
 extern volatile int a2dp_neg_codec_type;
