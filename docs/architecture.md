@@ -1,11 +1,10 @@
-# Architecture and engineering notes
+# アーキテクチャと設計ノート
 
-How the two halves of the bridge work, end to end, and why the non-obvious
-decisions in the code are the way they are. For the byte-level wire format see
-[protocol.md](protocol.md); for the block diagram and build steps see the
-[README](../README.md).
+ブリッジの2つの半分が端から端までどう動くのか、そしてコードの中の一見分かりにくい判断が
+なぜそうなっているのか。バイトレベルのワイヤフォーマットは [protocol.md](protocol.md)、
+ブロック図とビルド手順は [README](../README.md) を参照してください。
 
-## Signal path
+## 信号の流れ
 
 ```
 AirPlay PCM (s32, 48 kHz)  ─┐
@@ -17,165 +16,153 @@ ESP32: parse → Opus decode (48 kHz) → linear resample (44.1 kHz) → 32 KiB 
      → A2DP data callback → internal SBC encoder → Bluetooth speaker
 ```
 
-The host is the clock. The ESP32 only buffers and reports how full its buffer
-is; the host's pacing loop is what keeps the two crystals from drifting apart.
+クロックはホスト側です。ESP32 はバッファに貯めて、それがどれだけ埋まっているかを報告
+するだけです。2つの水晶がずれないようにしているのは、ホストのペーシングループです。
 
-## Host: sources and selection
+## ホスト側の音源と選択
 
-`uartrelay` opens two FIFOs (creating them if needed) and never blocks a
-writer:
+`uartrelay` は2つの FIFO を開き（なければ作成し）、書き込み側を決してブロックしません:
 
-| Source | FIFO | Format |
+| 音源 | FIFO | 形式 |
 | --- | --- | --- |
-| AirPlay | `argv[1]`, e.g. `/tmp/pcm-run/pcm.fifo` | s32 stereo, 48 kHz (configurable rate) |
-| Spotify | `$UARTRELAY_SPOTIFY_FIFO`, default `/tmp/pcm-run/spotify.fifo` | s16le stereo, 44.1 kHz |
+| AirPlay | `argv[1]`、例 `/tmp/pcm-run/pcm.fifo` | s32 ステレオ、48 kHz（レートは設定可） |
+| Spotify | `$UARTRELAY_SPOTIFY_FIFO`、既定 `/tmp/pcm-run/spotify.fifo` | s16le ステレオ、44.1 kHz |
 
-Audio is processed in blocks of 512 stereo frames. Both sources are read
-continuously; the inactive one is drained and discarded, so switching sources
-never plays stale audio. A block "has energy" when at least 32 of its 512 left
-samples are non-zero (neither shairport-sync nor a PulseAudio pipe sink dithers
-digital silence, so exact zeros mean silence).
+音声は 512 ステレオフレームのブロック単位で処理します。両方の音源を常に読み、非アクティブ
+側は読み捨てるので、切り替えたときに古い音声が鳴ることはありません。ブロックが「エネルギー
+を持つ」のは、512 個の左チャンネルサンプルのうち 32 個以上が非ゼロのときです
+（shairport-sync も PulseAudio のパイプシンクもデジタル無音をディザしないため、完全な
+ゼロは無音を意味します）。
 
-- With no active source, the first source with energy wins.
-- With an active source, 1.5 s without energy on it and energy on the other
-  one switches over.
-- On a switch the encoder, resampler and alignment state are reset, the
-  device ring gets a fresh prebuffer burst, and the speaker volume for that
-  source is applied.
+- 有効な音源がないときは、最初にエネルギーを持った音源が勝ちます。
+- 有効な音源があるとき、そちらが 1.5 秒エネルギーなしで、もう片方にエネルギーがあれば
+  切り替わります。
+- 切り替え時にはエンコーダ、リサンプラー、アラインメントの状態をリセットし、デバイスの
+  リングに新しいプリバッファバーストを入れ、その音源向けのスピーカー音量を適用します。
 
-AirPlay PCM is 32-bit with the 16-bit sample placed at an unknown byte offset
-(the source material decides, and it can change at every pause or track
-change). The relay detects the alignment structurally on every block —
-`(int16)word` fits, or the low half is zero, or the top byte is the sign
-extension — and switches extraction only after two consecutive agreeing
-blocks.
+AirPlay の PCM は 32 bit で、16 bit サンプルが未知のバイトオフセットに置かれています
+（音源素材が決めることで、ポーズや曲の切り替えごとに変わり得ます）。リレーはブロック
+ごとにアラインメントを構造的に判定します — `(int16)word` が収まる、下位半分がゼロ、
+最上位バイトが符号拡張、のいずれか — そして2ブロック連続で一致したときだけ抽出方法を
+切り替えます。
 
-## Host: encoding and pacing
+## ホスト側のエンコードとペーシング
 
-The chosen block is converted to 48 kHz (linear interpolation for 44.1 kHz
-Spotify input; AirPlay already arrives at 48 kHz), scaled by −6 dB for peak
-headroom, and accumulated into 20 ms frames (960 samples) for the Opus
-encoder at 256 kbps.
+選ばれたブロックは 48 kHz に変換され（44.1 kHz の Spotify 入力は線形補間、AirPlay は
+もともと 48 kHz）、ピークヘッドルームを取るために −6 dB スケーリングされ、256 kbps の
+Opus エンコーダ用に 20 ms フレーム（960 サンプル）へ蓄積されます。
 
-Playback is paced to real time by a token bucket: credit refills with wall
-clock up to 0.15 s, and each 512-frame block costs its own duration. That
-0.15 s of credit is also the prebuffer burst after a source switch, so the
-ESP32 ring fills quickly and then the feedback loop takes over.
+再生はトークンバケットで実時間に合わせます。クレジットは実時間で最大 0.15 秒まで補充され、
+512 フレームのブロックは自分の再生時間分のコストを消費します。この 0.15 秒のクレジットが
+音源切り替え後のプリバッファバーストも兼ねるので、ESP32 のリングはすぐに埋まり、その後は
+フィードバックループが引き継ぎます。
 
-## Host: ring-level feedback
+## ホスト側のリング残量フィードバック
 
-The firmware prints one `[stat]` line every ~10 s (see
-[protocol.md](protocol.md#6-status-line-device--host)). The relay reads those
-lines from the same UART (opened read/write, never blocking writes) and
-computes
+ファームウェアは約 10 秒ごとに `[stat]` 行を1行出力します
+（[protocol.md](protocol.md#6-ステータス行-デバイスからホスト) 参照）。リレーは同じ
+UART からその行を読み（読み書き両用で開き、書き込みはブロックしない）、次を計算します:
 
 ```
 rate = 1.0 + (24576 - ring) / 32768 * 0.02      clamped to [0.995, 1.01]
 block cost = (512 / input_rate) / rate
 ```
 
-`ring` is the reported occupancy in bytes and 24576 is the 75 % target of the
-32 KiB ring. Above 1.0 the relay sends slightly faster and eats its own
-backlog into the ring; below 1.0 it holds back and lets pipe backpressure
-build relay-side. No `[stat]` for 30 s falls back to exactly 1.0. After a
-serial open the ring is assumed empty, so the first interval corrects at the
-maximum rate.
+`ring` は報告された占有率（バイト）で、24576 は 32 KiB リングの 75 % 目標です。1.0 を
+超えるとリレーは少し速く送って自分のバックログをリングに流し込み、1.0 未満では抑えて
+パイプのバックプレッシャーをリレー側にためます。30 秒 `[stat]` が来なければ正確に 1.0 に
+戻ります。シリアルを開いた直後はリングが空とみなすので、最初の1区間は最大レートで
+補正します。
 
-## Firmware
+## ファームウェア
 
-The sketch starts Bluetooth first (on a clean heap), connects with PIN 0000
-and SSP, pre-arms auto-reconnect and a 15 s supervisor retry, then creates the
-Opus decoder — after the connection has settled — and starts a UART decoder
-task on core 1.
+スケッチはまず Bluetooth を起動し（きれいなヒープ上で）、PIN 0000 と SSP で接続し、
+自動再接続と 15 秒のスーパーバイザ再試行を先に仕込みます。そのあと（接続が落ち着いて
+から）Opus デコーダを作り、コア 1 で UART デコードタスクを開始します。
 
-The decoder task parses the frame stream, decodes Opus at 48 kHz, resamples
-linearly to 44.1 kHz and writes into the 32 KiB ring. The A2DP data callback
-reads the ring; a shortfall is filled with zeros and counted as an underrun.
-The SBC encoder is the ESP-IDF internal one, driven by the data callback (no
-external encoder object).
+デコードタスクはフレーム列を解析し、48 kHz で Opus をデコードし、44.1 kHz へ線形
+リサンプルして 32 KiB リングに書き込みます。A2DP のデータコールバックがリングから読み、
+足りない分はゼロで埋めてアンダーランとして数えます。SBC エンコーダは ESP-IDF 内蔵の
+もので、データコールバックから駆動されます（外部エンコーダオブジェクトはありません）。
 
-## Volume
+## 音量
 
-The iPhone slider arrives as shairport-sync `pvol` metadata (a dB value).
-The host maps −30 dB … 0 dB onto 0 … 44 (the useful quiet part of the
-speaker's range, since the speaker is already loud at a third of its scale),
-persists the last value in `/tmp/pcm-run/last-vol`, and sends it when it
-changes — while AirPlay is the active source — and on every serial open.
-While Spotify is active a fixed 64 is used, because Spotify's own app slider
-scales the PCM before it reaches the FIFO.
+iPhone のスライダーは shairport-sync の `pvol` メタデータ（dB 値）として届きます。
+ホストは −30 dB … 0 dB を 0 … 44 にマッピングし（スピーカーは目盛りの 3 分の 1 でもう
+十分大きいので、実用的な小音量域だけを使います）、最後の値を
+`/tmp/pcm-run/last-vol` に保存し、変化したとき（AirPlay が有効な音源のとき）と
+シリアルを開くたびに送ります。Spotify が有効な間は固定の 64 を使います。Spotify 自身の
+アプリのスライダーが、FIFO に届く前に PCM をスケーリングするからです。
 
-The firmware forwards these frames with AVRCP `SetAbsoluteVolume` and disables
-the library's PCM scaling (`A2DPNoVolumeControl`), so the speaker's amplifier
-is the only volume stage. Commands are coalesced to one per 200 ms and held
-back for 3 s after connecting. If no volume frame has arrived since boot, the
-firmware applies 16/127 on connect so the amplifier never sits at a stale
-level from before a reset.
+ファームウェアはこれらのフレームを AVRCP の `SetAbsoluteVolume` で転送し、ライブラリの
+PCM スケーリングを無効化します（`A2DPNoVolumeControl`）。これでスピーカーのアンプだけが
+音量段になります。コマンドは 200 ms に1回へまとめ、接続後 3 秒間は保留します。起動後に
+音量フレームが1つも来ていなければ、接続時に 16/127 を適用し、リセット前の古い音量のまま
+アンプが放置されないようにします。
 
-## Repository layout
+## リポジトリ構成
 
 ```
 esp32-uart-a2dp/
 ├── README.md
 ├── LICENSE
 ├── host/
-│   ├── uartrelay.c          host daemon: FIFOs → Opus → UART, feedback pacing
+│   ├── uartrelay.c          ホストデーモン: FIFO → Opus → UART、フィードバックペーシング
 │   └── Makefile
 ├── firmware/esp32_uart_a2dp/
-│   └── esp32_uart_a2dp.ino  ESP32-WROOM-32 sketch: UART → Opus → A2DP
+│   └── esp32_uart_a2dp.ino  ESP32-WROOM-32 向けスケッチ: UART → Opus → A2DP
 ├── docs/
-│   ├── architecture.md      this file: how it works, engineering notes
-│   ├── protocol.md          wire format v3, [stat] grammar, firmware state machine
-│   └── troubleshooting.md   configuration, OpenWrt build, troubleshooting, limits
+│   ├── architecture.md      この文書: 仕組み、設計ノート
+│   ├── protocol.md          ワイヤフォーマット v3、[stat] の文法、ファームウェアの状態遷移
+│   └── troubleshooting.md   設定、OpenWrt ビルド、トラブルシューティング、制限
 └── integrations/
     └── openwrt/
-        └── start-uart.sh    generic OpenWrt supervisor script
+        └── start-uart.sh    OpenWrt 用の汎用スーパーバイザスクリプト
 ```
 
-## Engineering notes
+## 設計ノート
 
-These are the non-obvious decisions in the code, kept because each one fixed a
-real failure.
+これらはコードの中の一見分かりにくい判断で、それぞれが実際の不具合を直したので残して
+います。
 
-**Arduino core 2.0.17, not 3.x.** On core 3.3.x / ESP-IDF 5.5 the legacy
-internal SBC encoder consumed 512 B at about 233/s — roughly 119.5 KB/s, 68 %
-of the 176.4 KB/s that 44.1 kHz stereo needs — so the ring stayed pinned full
-and about 31 % of the audio was dropped (static and choppiness). The same
-library on IDF 4.4 consumed correctly. On core 3.x the managed-encoder path
-consumed nothing at all. No `sdkconfig` option explains it, so the project
-stays on the core where consumption is proven.
+**Arduino コアは 3.x ではなく 2.0.17。** コア 3.3.x / ESP-IDF 5.5 では、レガシーな
+内蔵 SBC エンコーダが 1 秒あたり約 233 回、512 B を消費しました — およそ 119.5 KB/s
+で、44.1 kHz ステレオが必要とする 176.4 KB/s の 68 % です。そのためリングは常に満杯に
+張り付き、音声の約 31 % が捨てられました（ノイズと途切れ）。同じライブラリを IDF 4.4 で
+使うと正しく消費しました。コア 3.x ではマネージドエンコーダ経路がまったく消費しません
+でした。これを説明する `sdkconfig` のオプションは見つからないため、プロジェクトは消費が
+実証されているコアに留まっています。
 
-**Static 12 KiB scratch for libopus.** libopus allocates its decoder
-pseudostack with a ~60 KB `malloc`. With Bluetooth up, the largest free block
-on this board is around 38 KB, the allocation fails, the library keeps a NULL
-scratch pointer and CELT writes through it (crash). arduino-libopus exposes
-`global_stack` / `scratch_ptr`, so the sketch points both at a static 12 KiB,
-8-byte-aligned buffer *before* creating the decoder. Measured peak use for
-48 kHz stereo: 8228 bytes.
+**libopus 用に静的な 12 KiB スクラッチ。** libopus はデコーダの疑似スタックを約 60 KB
+の `malloc` で確保します。Bluetooth が起動していると、このボードの最大空きブロックは
+38 KB 程度で、確保は失敗し、ライブラリは NULL のスクラッチポインタを保持したまま CELT
+がそこへ書き込みます（クラッシュ）。arduino-libopus は `global_stack` / `scratch_ptr`
+を公開しているので、スケッチはデコーダを作る*前に*両方を静的な 12 KiB、8 バイト境界の
+バッファに向けます。48 kHz ステレオでの実測ピーク使用量は 8228 バイトです。
 
-**The decoder is created after Bluetooth settles,** and `start_raw()` is called
-before it, so the Bluetooth stack gets a clean heap at startup.
+**デコーダは Bluetooth が落ち着いてから作ります。** その前に `start_raw()` を呼ぶので、
+Bluetooth スタックは起動時にきれいなヒープを得られます。
 
-**Drop-oldest ring buffer.** Truncating *new* data when full splices stale
-backlog against fresh audio; discarding the *oldest* bytes costs a small skip
-instead. Drop-oldest makes the writer advance the tail, so the ring bodies run
-under a critical section (`memcpy` of at most ~3.5 KB, tens of µs) instead of
-a lock-free SPSC scheme.
+**drop-oldest リングバッファ。** 満杯時に*新しい*データを切り捨てると、古いバックログと
+新しい音声が継ぎ合わされます。*古い*バイトを捨てれば、少し飛ぶだけで済みます。
+drop-oldest では書き込み側がテールを進めるので、リング本体は（最大約 3.5 KB、数十 µs
+の `memcpy`）クリティカルセクションの下で動かすことになり、ロックフリーの SPSC 方式には
+していません。
 
-**No library volume scaling.** The library's default volume control applies an
-exponential curve to the PCM whenever the speaker reports its absolute volume
-(47/127 ≈ −24 dB), which buried music under the speaker's idle hiss. The
-sketch passes PCM through untouched and lets the speaker's amp own the level.
+**ライブラリによる音量スケーリングなし。** ライブラリの既定の音量制御は、スピーカーが
+絶対音量を報告するたび（47/127 ≈ −24 dB）PCM に指数カーブをかけ、音楽がスピーカーの
+アイドルヒスに埋もれました。スケッチは PCM を無加工で通し、音量はスピーカーのアンプに
+任せます。
 
-**−6 dB before Opus.** Full-scale peaks that ADPCM used to soften survive Opus
-intact and clipped the speaker at low volume settings, so the host halves both
-channels before encoding.
+**Opus の前に −6 dB。** ADPCM が和らげていたフルスケールのピークは Opus を通っても
+そのまま残り、小音量設定時にスピーカーをクリップさせました。そこでホストは符号化の前に
+両チャンネルを半分にします。
 
-**Modest feedback gain.** A stronger loop (the first version allowed ±2 %)
-moved more bytes per 10 s interval than the ring holds and limit-cycled
-between full and empty. 0.02 gain with a 0.995–1.01 clamp caps one interval's
-correction at roughly 17 KB of fill or 9 KB of drain, asymmetric toward
-staying full, because drops happen on the empty side.
+**控えめなフィードバックゲイン。** 強いループ（初版は ±2 % を許していました）は、
+10 秒の区間でリングが保持できる以上のバイトを動かし、満杯と空の間でリミットサイクル
+しました。0.02 のゲインと 0.995–1.01 のクランプで、1区間の補正は約 17 KB の充填か
+約 9 KB の排出に収まり、ドロップは空側で起きるので満杯側に非対称です。
 
-**Not blocking on the UART.** Both the audio path and the volume thread write
-through one mutex; writes poll with a 500 ms timeout instead of blocking
-forever, and a failure closes the serial port so the main loop can reopen it.
+**UART でブロックしない。** 音声経路と音量スレッドは1つのミューテックス越しに書き込み、
+書き込みは永久にブロックせず 500 ms のタイムアウトでポーリングします。失敗したらシリアル
+ポートを閉じ、メインループが開き直せるようにします。

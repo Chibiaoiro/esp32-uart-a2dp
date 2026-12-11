@@ -1,49 +1,49 @@
-# Wire protocol (version 3)
+# ワイヤプロトコル v3
 
-This document describes what travels over the UART between the host daemon
-(`host/uartrelay.c`) and the firmware
-(`firmware/esp32_uart_a2dp/esp32_uart_a2dp.ino`). It is enough to write your
-own host or device implementation; nothing else is exchanged.
+この文書は、ホストデーモン（`host/uartrelay.c`）とファームウェア
+（`firmware/esp32_uart_a2dp/esp32_uart_a2dp.ino`）の間で UART 上を流れるものを説明
+します。自分でホストやデバイスの実装を書くのに十分な内容で、これ以外にやり取りは
+ありません。
 
-- **Topology:** one host, one ESP32, one UART, full duplex.
-- **Host → device:** audio frames and volume frames, binary.
-- **Device → host:** ASCII status lines (`[stat]`), for pacing feedback and
-  diagnostics.
+- **トポロジ:** 1ホスト、1台の ESP32、1本の UART、全二重。
+- **ホスト → デバイス:** オーディオフレームと音量フレーム（バイナリ）。
+- **デバイス → ホスト:** ASCII のステータス行（`[stat]`）。ペーシングのフィードバックと
+  診断用。
 
-## 1. Physical layer
+## 1. 物理層
 
-| Property | Value |
+| 項目 | 値 |
 | --- | --- |
-| Baud rate | 921600 |
-| Framing | 8 data bits, no parity, 1 stop bit (8N1) |
-| Flow control | none (RTS/CTS off) |
-| Encoding | binary, no line discipline, raw mode on the host |
+| ボーレート | 921600 |
+| フレーミング | データ 8 bit、パリティなし、ストップ 1 bit（8N1） |
+| フロー制御 | なし（RTS/CTS オフ） |
+| エンコード | バイナリ、ラインディシプリンなし、ホスト側は raw モード |
 
-At 8N1, one byte costs 10 bit times, so the payload budget is
-921600 / 10 = **92,160 bytes/s**. Opus at 256 kbps produces about
-32,000 bytes/s, roughly 35 % of that budget; the remainder absorbs framing,
-the status lines in the other direction, and packet-size variation.
+8N1 では1バイトが 10 ビット時間なので、ペイロード予算は 921600 / 10 =
+**92,160 バイト/秒**です。256 kbps の Opus は約 32,000 バイト/秒を生み、これは予算の
+およそ 35 % です。残りはフレーミング、逆向きのステータス行、パケットサイズの変動を
+吸収します。
 
-The host opens the port `O_RDWR | O_NONBLOCK`, puts it in raw mode, and never
-blocks on a write for more than 500 ms. The device needs no flow control: if
-the host writes faster than the device can consume, the device's ring buffer
-policy handles it (section 5) and the feedback loop slows the host down.
+ホストはポートを `O_RDWR | O_NONBLOCK` で開き、raw モードにし、書き込みで 500 ms を
+超えてブロックしません。デバイス側にフロー制御は不要です。ホストがデバイスの消費より
+速く書いても、デバイスのリングバッファ方針（第5節）が処理し、フィードバックループが
+ホストを減速させます。
 
-## 2. Frame types
+## 2. フレーム種別
 
-Every frame starts with the two-byte prefix `0xA5` then a type byte.
+すべてのフレームは2バイトのプレフィックス `0xA5` と、それに続く種別バイトで始まります。
 
-| Type byte | Frame | Length |
+| 種別バイト | フレーム | 長さ |
 | --- | --- | --- |
-| `0x5C` | Audio (one Opus packet) | 5 + payload |
-| `0x5B` | Volume (0–127) | 3 |
+| `0x5C` | オーディオ（Opus パケット1つ） | 5 + ペイロード |
+| `0x5B` | 音量（0–127） | 3 |
 
-There is no version field, no checksum and no length negotiation. The type
-bytes double as the version: an implementation that speaks this document
-sends `0x5C` for audio. (Earlier experimental formats used different type
-bytes and are not supported by this release.)
+バージョンフィールドもチェックサムも長さのネゴシエーションもありません。種別バイトが
+バージョンを兼ねています。この文書に従う実装は、オーディオに `0x5C` を送ります。
+（以前の実験的なフォーマットは別の種別バイトを使っており、このリリースでは
+サポートしません。）
 
-### 2.1 Audio frame
+### 2.1 オーディオフレーム
 
 ```
  offset  bytes  field
@@ -55,23 +55,23 @@ bytes and are not supported by this release.)
       5    n    payload          one Opus packet
 ```
 
-- **Payload:** exactly one Opus packet produced with 48 kHz, 2 channels,
-  `OPUS_APPLICATION_AUDIO`, 20 ms frames (960 samples per channel),
-  target 256 kbps, VBR. At 50 frames/s that averages about 640 bytes per
-  packet, and never more than 1275 (RFC 6716 maximum).
-- **Sequence:** incremented once per audio frame, wraps at 256. The receiver
-  uses it only to count gaps; it never reorders or retransmits. A single
-  lost frame is 20 ms of audio, which the receiver's ring absorbs.
-- **Cadence:** one frame per 20 ms of media time. Media time is paced by the
-  host (section 4), not by the UART's raw speed.
+- **ペイロード:** 48 kHz、2チャンネル、`OPUS_APPLICATION_AUDIO`、20 ms フレーム
+  （チャンネルあたり 960 サンプル）、目標 256 kbps、VBR で作った Opus パケット
+  ちょうど1つ。毎秒 50 フレームなので平均約 640 バイト/パケットで、1275 バイト
+  （RFC 6716 の上限）を超えることはありません。
+- **シーケンス:** オーディオフレームごとに1つ増え、256 で折り返します。受信側は欠番を
+  数えるためだけに使い、並べ替えも再送もしません。1フレーム落ちても 20 ms の音声で、
+  受信側のリングが吸収します。
+- **間隔:** メディア時間 20 ms につき1フレーム。メディア時間は UART の生の速度ではなく、
+  ホストが刻みます（第4節）。
 
-Example — sequence 7, 160-byte payload:
+例 — シーケンス 7、160 バイトのペイロード:
 
 ```
 A5 5C 07 A0 00 <160 bytes of Opus>
 ```
 
-### 2.2 Volume frame
+### 2.2 音量フレーム
 
 ```
  offset  bytes  field
@@ -81,27 +81,26 @@ A5 5C 07 A0 00 <160 bytes of Opus>
       2    1    volume           0..127 (values above 127 are clamped)
 ```
 
-A volume frame may appear between any two audio frames; it is not tied to a
-sequence number and may be repeated. It means "set the speaker's absolute
-volume to this value out of 127".
+音量フレームはどのオーディオフレームの間にも現れ得ます。シーケンス番号には紐付かず、
+繰り返してもかまいません。「スピーカーの絶対音量を、127 段階中のこの値にせよ」という
+意味です。
 
-- The host sends it when the AirPlay slider changes, and always once when the
-  serial port is (re)opened, because the device forgets the value across a
-  reset.
-- Repeats are cheap but not free: the device coalesces AVRCP commands to one
-  per 200 ms and ignores volume entirely for the first ~3 s after A2DP
-  connects (the AVRCP session is not up yet).
+- ホストは AirPlay のスライダーが変わったときに送り、シリアルポートを（再）オープン
+  したときには必ず1回送ります。デバイスはリセットをまたいで値を忘れるからです。
+- 繰り返しは安価ですが無料ではありません。デバイスは AVRCP コマンドを 200 ms に1回へ
+  まとめ、A2DP 接続後の最初の約3秒は音量を完全に無視します（AVRCP セッションがまだ
+  上がっていないため）。
 
-Example — volume 22:
+例 — 音量 22:
 
 ```
 A5 5B 16
 ```
 
-## 3. Receiver state machine (device side)
+## 3. デバイス側の受信状態遷移
 
-The firmware parser is a byte-at-a-time state machine; it never blocks and it
-resynchronises on any framing error.
+ファームウェアのパーサは1バイトずつ進む状態機械で、決してブロックせず、フレーミング
+エラーが起きたらどこでも再同期します。
 
 ```
  state 0  hunt magic        on 0xA5 -> state 1, else stay
@@ -120,27 +119,25 @@ resynchronises on any framing error.
  state 6  volume value      clamp to 127, store, -> state 0
 ```
 
-Notes:
+注記:
 
-- Bytes that do not fit the grammar are silently discarded. Boot messages,
-  a partially written frame after a host restart, or line noise all just cost
-  a resync.
-- `0xA5` cannot start a valid UTF-8 sequence, and the device's own ASCII
-  output never contains it, so the magic is unambiguous on this link.
-- An impossible length is treated as corruption: the packet is dropped and
-  the parser hunts for the next magic. Payload corruption itself is not
-  detected (no CRC) and would decode to noise for 20 ms.
-- Counters (`seq_gaps`, `opus_errors`, underruns) appear in the status line,
-  so loss is observable without extra protocol.
+- 文法に合わないバイトは黙って捨てられます。起動メッセージ、ホスト再起動後の書きかけ
+  フレーム、線のノイズは、どれも再同期のコストだけで済みます。
+- `0xA5` は有効な UTF-8 シーケンスを開始できず、デバイス自身の ASCII 出力にも現れない
+  ので、この回線上でマジックは一意です。
+- あり得ない長さは破損とみなします。パケットを捨て、パーサは次のマジックを探します。
+  ペイロード自体の破損は検出されず（CRC なし）、20 ms のノイズとしてデコードされます。
+- カウンタ（`seq_gaps`、`opus_errors`、アンダーラン）はステータス行に出るので、追加の
+  プロトコルなしで損失を観測できます。
 
-## 4. Pacing and the feedback loop
+## 4. ペーシングとフィードバックループ
 
-The UART has no clock line. Host audio production and ESP32 consumption run
-on different crystals, so a fixed send rate either fills the device ring
-forever (growing delay, then drops) or drains it (underruns, clicks).
+UART にはクロック線がありません。ホストの音声生成と ESP32 の消費は別々の水晶で動く
+ため、送信レートを固定すると、デバイスのリングが永久に埋まり続ける（遅延が増え、やがて
+ドロップする）か、枯渇する（アンダーラン、クリック）かのどちらかになります。
 
-The host paces playback in media time with a token bucket and trims the rate
-from the device's buffer level:
+ホストはトークンバケットでメディア時間に沿って再生を刻み、デバイスのバッファ残量で
+レートを調整します:
 
 ```
 credit += elapsed_wall_time                     (capped at 0.15 s)
@@ -151,47 +148,42 @@ else: sleep(block_cost - credit)
 feedback_rate = clamp(1.0 + (24576 - ring) / 32768 * 0.02, 0.995, 1.01)
 ```
 
-- A 512-frame block of AirPlay audio at 48 kHz costs 10.67 ms of media time;
-  the same block of Spotify audio at 44.1 kHz costs 11.61 ms before
-  resampling.
-- `ring` is the occupancy in bytes reported by the device. `24576 / 32768`
-  is the 75 % target: full-side drops are harmless (drop-oldest), empty-side
-  drops are audible, so the loop aims slightly high.
-- The ±0.5 % / +1 % clamp limits one 10 s interval to roughly 17 KB of fill
-  or 9 KB of drain — less than the ring holds, which prevents the
-  full↔empty oscillation a stronger loop produced.
-- No status line for 30 s (device rebooted, cable, wrong port) means the
-  factor returns to exactly 1.0, so a dead feedback path never stalls
-  playback.
-- On serial open the host assumes `ring = 0` and starts at the maximum
-  factor; the first real status line corrects it.
+- 48 kHz の AirPlay 音声の 512 フレームブロックはメディア時間 10.67 ms、44.1 kHz の
+  Spotify の同じブロックはリサンプル前で 11.61 ms です。
+- `ring` はデバイスが報告する占有率（バイト）。`24576 / 32768` が 75 % 目標です。
+  満杯側のドロップは無害（drop-oldest）で、空側のドロップは聞こえます。だからループは
+  少し高めを狙います。
+- ±0.5 % / +1 % のクランプにより、1回の 10 秒区間の補正は約 17 KB の充填か約 9 KB の
+  排出に収まります。リングが保持できる量より少ないので、強いループが出していた
+  満杯↔空の振動を防げます。
+- 30 秒ステータス行がなければ（デバイスの再起動、ケーブル、ポート違い）、係数は正確に
+  1.0 に戻ります。フィードバック経路が死んでも再生が止まらないようにするためです。
+- シリアルオープン時はホストが `ring = 0` を仮定して最大係数で始まり、最初の実際の
+  ステータス行で補正されます。
 
-The 0.15 s of bucket credit is also the prebuffer: after a source switch or a
-serial open, the host can send 0.15 s of audio immediately, which fills the
-device ring toward the target faster than real time.
+0.15 秒のバケットクレジットはプリバッファも兼ねます。音源の切り替えやシリアルオープンの
+後、ホストは 0.15 秒分の音声を即座に送れるので、デバイスのリングは実時間より速く目標へ
+近づきます。
 
-## 5. Device ring buffer policy
+## 5. デバイス側リングバッファの方針
 
-The device decodes 48 kHz stereo Opus, resamples to 44.1 kHz and stores
-16-bit stereo frames in a 32 KiB ring (one byte reserved, so 32,767 usable).
+デバイスは 48 kHz ステレオの Opus をデコードし、44.1 kHz にリサンプルして、16 bit
+ステレオフレームを 32 KiB のリングに保存します（1バイト予約で、使用可能は 32,767）。
 
-- **Consumer:** the A2DP data callback asks for `len` bytes. It gets what is
-  available (4-byte aligned) and zeros for the rest; a short read counts as
-  one underrun.
-- **Producer:** writes are 4-byte aligned. If the ring cannot hold the whole
-  write, the **oldest** bytes are discarded (counted in `drop=`) and the new
-  audio is kept. A slow consumer therefore costs a small skip, never a
-  permanent backlog of stale audio.
-- 32 KiB at 176,400 bytes/s (44.1 kHz stereo S16) is ≈ 186 ms; the 24 KiB
-  feedback target is ≈ 139 ms.
+- **消費者:** A2DP データコールバックが `len` バイトを要求します。ある分（4バイト境界）
+  を取り、残りはゼロで埋めます。ショートリードはアンダーラン1回として数えます。
+- **生産者:** 書き込みは 4バイト境界です。リングに書き込み全体が入らない場合、
+  **最も古い**バイトを捨て（`drop=` に計上）、新しい音声を残します。遅い消費者は
+  小さな飛びのコストで済み、古い音声のバックログが永久に残ることはありません。
+- 176,400 バイト/秒（44.1 kHz ステレオ S16）で 32 KiB は約 186 ms、24 KiB の
+  フィードバック目標は約 139 ms です。
 
-The buffer holds ~0.19 s, so it can absorb jitter and a couple of lost
-frames, but it cannot hide a consumer that is systematically 2 % slow — that
-is what the pacing loop is for.
+バッファは約 0.19 秒分なので、ジッタや数フレームの損失は吸収できますが、体系的に 2 %
+遅い消費者は隠せません。そのためのペーシングループです。
 
-## 6. Status line (device → host)
+## 6. ステータス行 デバイスからホスト
 
-Once every 10 s the firmware prints one ASCII line to the same UART:
+ファームウェアは 10 秒に1回、同じ UART に ASCII 行を1行出力します:
 
 ```
 [stat] bt=connected ring=24512/32768 rmin=8128 rmax=30112 frames=1204 gaps=0
@@ -200,52 +192,51 @@ stackfree=7312 att=1 vol=22 up=1830s opus=36000 oerr=0 sbc=44100hz/2-53bp
 cblen=512(512-512) cbn=80000 cbtot=40960000
 ```
 
-*(Field values above are illustrative; the shape and order are what matters.)*
+*（上のフィールドの値は例です。大事なのは形と順序です。）*
 
-| Field | Meaning |
+| フィールド | 意味 |
 | --- | --- |
-| `bt=` | A2DP connection state: `connected` or `searching` |
-| `ring=N/CAP` | current ring occupancy and capacity, bytes |
-| `rmin=` / `rmax=` | minimum / maximum occupancy since the previous line |
-| `frames=` | Opus packets decoded successfully (total) · `gaps=` sequence gaps |
-| `ur=` | underruns (data callback found the ring short) |
-| `or=` | overruns (a write had to drop old bytes) |
-| `drop=` | bytes discarded by the drop-oldest policy |
-| `peak=` | peak absolute sample handed to the Bluetooth stack since the last line |
-| `drms=` / `dzcr=` | decoded PCM level / zero-crossing rate per mille (music vs noise check) |
-| `cbrms=` / `cbzcr=` | the same meters at the data callback |
-| `heap=` | free heap, bytes · `stackfree=` decoder task stack high-water mark |
-| `att=` | supervisor connection attempts · `vol=` last volume applied |
-| `up=` | uptime, seconds |
-| `opus=` / `oerr=` | Opus frames decoded / decode errors |
-| `sbc=` | negotiated SBC rate and bitpool range, **only with a patched library and `A2DP_NEG_DIAG`** (see [troubleshooting.md](troubleshooting.md#configuration)) |
-| `cblen=` | last callback request, with min–max since the previous line |
-| `cbn=` / `cbtot=` | data-callback calls / total bytes requested |
+| `bt=` | A2DP の接続状態: `connected` または `searching` |
+| `ring=N/CAP` | 現在のリング占有率と容量（バイト） |
+| `rmin=` / `rmax=` | 前の行以降の最小 / 最大占有率 |
+| `frames=` | デコードに成功した Opus パケット数（累計）· `gaps=` はシーケンスの欠番 |
+| `ur=` | アンダーラン（データコールバックがリング不足を見つけた回数） |
+| `or=` | オーバーラン（書き込みが古いバイトを捨てざるを得なかった回数） |
+| `drop=` | drop-oldest 方針で捨てたバイト数 |
+| `peak=` | 前の行以降に Bluetooth スタックへ渡したサンプルの絶対値ピーク |
+| `drms=` / `dzcr=` | デコード後 PCM のレベル / ゼロクロス率（パーミル、音楽かノイズかの確認用） |
+| `cbrms=` / `cbzcr=` | データコールバック時点の同じメーター |
+| `heap=` | 空きヒープ（バイト）· `stackfree=` はデコーダタスクのスタック最低残量 |
+| `att=` | スーパーバイザの接続試行回数 · `vol=` 最後に適用した音量 |
+| `up=` | 稼働時間（秒） |
+| `opus=` / `oerr=` | デコードした Opus フレーム数 / デコードエラー数 |
+| `sbc=` | ネゴシエートされた SBC レートとビットプール範囲。**パッチ済みライブラリと `A2DP_NEG_DIAG` がある場合のみ**（[troubleshooting.md](troubleshooting.md#設定) 参照） |
+| `cblen=` | 最後のコールバック要求。前の行以降の最小–最大付き |
+| `cbn=` / `cbtot=` | データコールバックの呼び出し回数 / 要求した合計バイト数 |
 
-The host uses exactly one field: it looks for a line containing `[stat]` and
-`ring=`, parses `ring=%d/%d`, and feeds the first number into the pacing loop.
-Everything else is for humans reading the serial monitor. Lines longer than
-511 bytes are discarded and the parser resynchronises; the device's boot
-messages and the per-event `[bt]`/`[vol]`/`[opus]` lines are ignored.
+ホストが使うフィールドはちょうど1つです。`[stat]` と `ring=` を含む行を探し、
+`ring=%d/%d` を解析して、最初の数をペーシングループに渡します。それ以外はすべて、
+シリアルモニタを読む人間のためのものです。511 バイトを超える行は捨ててパーサを再同期
+します。デバイスの起動メッセージや、イベントごとの `[bt]`/`[vol]`/`[opus]` 行は無視
+します。
 
-A host implementation may ignore the status line entirely; it will still get
-audio, but the two clocks will slowly drift apart. With the loop, the ring
-occupancy stays near the target for hours.
+ステータス行を完全に無視するホスト実装でも、音声は得られます。ただし2つのクロックは
+ゆっくりずれていきます。ループがあれば、リング占有率は何時間でも目標付近に留まります。
 
-## 7. Capacity and timing summary
+## 7. 容量とタイミングのまとめ
 
-| Quantity | Calculation | Value |
+| 量 | 計算 | 値 |
 | --- | --- | --- |
-| UART payload rate | 921600 / 10 | 92,160 B/s |
-| Opus stream | 256,000 / 8 | 32,000 B/s (35 %) |
-| Frame overhead | 5 bytes per ~640-byte packet | ~1 % |
-| Audio frame rate | 1 / 0.020 s | 50 frames/s |
-| Ring duration | 32768 / 176400 | ~186 ms |
-| Feedback period | firmware timer | 10 s (stale at 30 s) |
+| UART ペイロードレート | 921600 / 10 | 92,160 B/s |
+| Opus ストリーム | 256,000 / 8 | 32,000 B/s（35 %） |
+| フレームのオーバーヘッド | 約 640 バイトのパケットごとに 5 バイト | 約 1 % |
+| オーディオフレームレート | 1 / 0.020 s | 50 フレーム/秒 |
+| リングの長さ | 32768 / 176400 | 約 186 ms |
+| フィードバック周期 | ファームウェアのタイマー | 10 秒（30 秒で失効） |
 
-## 8. Compatibility
+## 8. 互換性
 
-Wire format **v3** is what this release speaks on both sides. The host and
-the firmware are versioned together; there is no negotiation, so flash both
-from the same tag. If you change the framing, change the type byte (or add a
-handshake) so an old counterpart fails cleanly instead of misparsing.
+このリリースが両側で話すのはワイヤフォーマット **v3** です。ホストとファームウェアは
+一緒にバージョンを上げます。ネゴシエーションはないので、同じタグから両方を書き込んで
+ください。フレーミングを変えるなら、種別バイトを変える（またはハンドシェイクを足す）こと
+で、古い相手が誤解析せず、きれいに失敗するようにしてください。

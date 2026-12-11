@@ -1,53 +1,52 @@
-# Configuration and troubleshooting
+# 設定とトラブルシューティング
 
-Everything that is not explained in the [README](../README.md) or in
-[architecture.md](architecture.md) / [protocol.md](protocol.md): the full
-constant and environment-variable reference, the OpenWrt cross-build, the
-symptom table, and the current limits.
+[README](../README.md) にも [architecture.md](architecture.md) /
+[protocol.md](protocol.md) にも書いていないすべて: 定数と環境変数の完全なリファレンス、
+OpenWrt 向けクロスビルド、症状別の表、そして現在の制限です。
 
-## Configuration
+## 設定
 
-There is no config file. Everything is a constant or an environment variable.
+設定ファイルはありません。すべてが定数か環境変数です。
 
-**Host (`host/uartrelay.c`)**
+**ホスト（`host/uartrelay.c`）**
 
-| Constant | Value | Meaning |
+| 定数 | 値 | 意味 |
 | --- | --- | --- |
-| `OPUS_BITRATE` | 256000 | UART-side Opus bitrate |
-| `OPUS_FRAME_SAMPLES` | 960 | 20 ms at 48 kHz |
-| `FB_RING_TARGET` | 24576 | target ring occupancy (75 % of 32 KiB) |
-| `FB_RING_CAP` | 32768 | ring size the firmware reports |
-| feedback gain / clamp | 0.02 / 0.995–1.01 | pacing trim per `[stat]` interval |
-| `FB_STALE_S` | 30 | fall back to 1.0× without feedback |
-| `PACE_BURST_S` | 0.15 | prebuffer burst / token bucket depth |
-| `VOL_CAP` | 44 | AirPlay 0–127 range actually used |
-| `DEFAULT_AIRPLAY_VOL` | 22 | volume before the first slider event |
-| `SPOTIFY_AMP_VOL` | 64 | fixed speaker level while Spotify plays |
+| `OPUS_BITRATE` | 256000 | UART 側の Opus ビットレート |
+| `OPUS_FRAME_SAMPLES` | 960 | 48 kHz で 20 ms |
+| `FB_RING_TARGET` | 24576 | リング占有率の目標（32 KiB の 75 %） |
+| `FB_RING_CAP` | 32768 | ファームウェアが報告するリングの大きさ |
+| フィードバックのゲイン / クランプ | 0.02 / 0.995–1.01 | `[stat]` 区間ごとのペーシング補正 |
+| `FB_STALE_S` | 30 | フィードバックなしのとき 1.0 倍に戻すまで |
+| `PACE_BURST_S` | 0.15 | プリバッファバースト / トークンバケットの深さ |
+| `VOL_CAP` | 44 | AirPlay の 0–127 のうち実際に使う範囲 |
+| `DEFAULT_AIRPLAY_VOL` | 22 | 最初のスライダーイベントまでの音量 |
+| `SPOTIFY_AMP_VOL` | 64 | Spotify 再生中の固定スピーカー音量 |
 
-Environment: `UARTRELAY_SPOTIFY_FIFO`, `UARTRELAY_META`,
-`UARTRELAY_DUMP` (write the framed stream to a file, for debugging).
+環境変数: `UARTRELAY_SPOTIFY_FIFO`、`UARTRELAY_META`、`UARTRELAY_DUMP`
+（フレーム化したストリームをファイルに書き出す。デバッグ用）。
 
-**Firmware (`firmware/esp32_uart_a2dp/esp32_uart_a2dp.ino`)**
+**ファームウェア（`firmware/esp32_uart_a2dp/esp32_uart_a2dp.ino`）**
 
-| Constant | Value | Meaning |
+| 定数 | 値 | 意味 |
 | --- | --- | --- |
-| `SPEAKER_ADDR` | zeros | **set this** — your speaker's Bluetooth address |
-| `RING_SIZE` | 32 KiB | PCM ring buffer |
-| `DEFAULT_VOL` | 16 | applied after boot if no volume frame arrives |
-| `UART_TASK_STACK_BYTES` | 12288 | decoder task stack |
-| serial | 921600 | UART0 baud, 8N1 |
+| `SPEAKER_ADDR` | ゼロ | **これを設定** — スピーカーの Bluetooth アドレス |
+| `RING_SIZE` | 32 KiB | PCM リングバッファ |
+| `DEFAULT_VOL` | 16 | 音量フレームが来ないまま起動したときに適用 |
+| `UART_TASK_STACK_BYTES` | 12288 | デコーダタスクのスタック |
+| シリアル | 921600 | UART0 のボーレート、8N1 |
 
-**`sbc=` in `[stat]` needs a patched library.** The stock ESP32-A2DP release
-does not expose what the speaker negotiated on `ESP_A2D_AUDIO_CFG_EVT`. A
-locally patched copy that publishes the `a2dp_neg_*` globals, plus
-`A2DP_NEG_DIAG` defined for the sketch, makes the field report the real SBC
-rate and bitpool range; without either it reports 0. If your patched library
-exports different symbol names, adjust them in the sketch.
+**`[stat]` の `sbc=` にはパッチ済みライブラリが必要です。** 本家の ESP32-A2DP
+リリースは、スピーカーが `ESP_A2D_AUDIO_CFG_EVT` でネゴシエートした内容を公開しません。
+`a2dp_neg_*` グローバルを公開するようローカルでパッチしたコピーと、スケッチに定義した
+`A2DP_NEG_DIAG` があれば、このフィールドは実際の SBC レートとビットプール範囲を報告
+します。どちらかが欠けると 0 を報告します。パッチ済みライブラリが別のシンボル名を公開
+している場合は、スケッチ側で合わせてください。
 
 ### shairport-sync
 
-shairport-sync needs to deliver 32-bit stereo PCM to a pipe and report volume
-as metadata (without scaling the samples itself):
+shairport-sync は 32 bit ステレオ PCM をパイプに流し、音量をメタデータとして報告する
+必要があります（サンプル自体はスケーリングしない）:
 
 ```conf
 general = {
@@ -67,32 +66,30 @@ metadata = {
 };
 ```
 
-Fix `output_rate` and `output_format` explicitly: shairport-sync otherwise
-picks the deepest format of the incoming audio or its defaults (S16_LE /
-44100 for classic AirPlay), and the relay expects 32-bit stereo frames. The
-`pipe` backend delivers raw PCM with no inter-sample timing, so the relay is
-the clock.
+`output_rate` と `output_format` は明示的に固定してください。そうしないと
+shairport-sync は入力音声の最も深いフォーマットか、あるいは既定値（Classic AirPlay
+では S16_LE / 44100）を選びます。リレーは 32 bit ステレオフレームを期待しています。
+`pipe` バックエンドはサンプル間のタイミングを持たない生 PCM を渡すので、クロックは
+リレーになります。
 
 ### Spotify
 
-Point a PulseAudio or PipeWire pipe sink at the second FIFO:
+PulseAudio または PipeWire のパイプシンクを、2つ目の FIFO に向けます:
 
 ```sh
 pactl load-module module-pipe-sink \
   file=/tmp/pcm-run/spotify.fifo format=s16le rate=44100 channels=2
 ```
 
-and cap the sink volume if the app output would otherwise overdrive the
-bridge.
+アプリの出力がブリッジをオーバードライブしそうなら、シンクの音量を制限してください。
 
-## Cross-compiling for OpenWrt
+## OpenWrt 向けクロスコンパイル
 
-OpenWrt needs `libopus` on the router: cross-compile the daemon on your build
-host, or compile it on the router itself with `gcc` and `libopus-dev` from
-`opkg`.
+OpenWrt ではルーター上に `libopus` が必要です。ビルドホストでデーモンをクロスコンパイル
+するか、ルーター自身で `gcc` と `opkg` の `libopus-dev` を使ってコンパイルします。
 
-Any cross toolchain works; a `zig cc` example for aarch64 musl is in the
-Makefile header:
+クロスツールチェーンはどれでも動きます。aarch64 musl 向けの `zig cc` の例は Makefile
+の先頭にあります:
 
 ```sh
 make CC="zig cc -target aarch64-linux-musl" \
@@ -100,48 +97,46 @@ make CC="zig cc -target aarch64-linux-musl" \
      OPUS_LIBS="/path/to/opus/lib/libopus.a -lm"
 ```
 
-Put the resulting binary in `/usr/bin/uartrelay` and load the serial modules:
+できたバイナリを `/usr/bin/uartrelay` に置き、シリアルモジュールを読み込みます:
 
 ```sh
 opkg update
 opkg install kmod-usb-serial kmod-usb-serial-cp210x    # CH340: kmod-usb-serial-ch341
 ```
 
-An example supervisor script is in
-[`integrations/openwrt/start-uart.sh`](../integrations/openwrt/start-uart.sh).
+スーパーバイザスクリプトの例は
+[`integrations/openwrt/start-uart.sh`](../integrations/openwrt/start-uart.sh) にあります。
 
-## Troubleshooting
+## トラブルシューティング
 
-| Symptom | Likely cause |
+| 症状 | 考えられる原因 |
 | --- | --- |
-| No sound, `[bt] searching` forever | `SPEAKER_ADDR` still zeros, speaker not in pairing mode, or out of range. The supervisor retries every 15 s. |
-| Sound, but static/choppy, ring pinned at 32768 | Firmware built with ESP32 core 3.x. Use 2.0.17. |
-| Sound is slow / low-pitched | The A2DP rate mismatch; check `sbc=` in `[stat]` (needs the patched library and `A2DP_NEG_DIAG`, see above) and that the host resamples to 48 kHz. |
-| Very loud right after a reset | The ESP32 forgot the volume; it applies `DEFAULT_VOL` until the first volume frame arrives. Move the iPhone slider once. |
-| Quiet, or volume jumps around | AirPlay volume metadata not reaching the host: check the `metadata` block and `UARTRELAY_META`. |
-| Crackles only while AirPlay is active | PCM alignment not settling: look for `sample shift` lines on stderr; check shairport-sync outputs `S32_LE` at 48 kHz. |
-| `uartrelay: /dev/ttyUSB0 not available, discarding` | Missing `kmod-usb-serial-cp210x` (or `-ch341`), wrong device path, or the ESP32 is not plugged in. Audio is discarded, not buffered. |
-| Ring climbs to full and stays | Nothing is consuming: the A2DP connection dropped (`bt=` in `[stat]`), or the sketch is not the one you think it is. |
-| `opus_encode failed` | The host's libopus is missing/mismatched; rebuild against the headers you link. |
+| 音が出ず、`[bt] searching` のまま | `SPEAKER_ADDR` がゼロのまま、スピーカーがペアリングモードでない、または範囲外。スーパーバイザは 15 秒ごとに再試行します。 |
+| 音は出るがノイズまじりで途切れ、リングが 32768 に張り付く | ESP32 コア 3.x でビルドしたファームウェア。2.0.17 を使ってください。 |
+| 音が遅い / 低く聞こえる | A2DP のレート不一致。`[stat]` の `sbc=` を確認し（パッチ済みライブラリと `A2DP_NEG_DIAG` が必要、上記参照）、ホストが 48 kHz にリサンプルしていることを確かめてください。 |
+| リセット直後だけ非常に大きい | ESP32 が音量を忘れています。最初の音量フレームが届くまで `DEFAULT_VOL` を適用します。iPhone のスライダーを一度動かしてください。 |
+| 小さい、または音量が暴れる | AirPlay の音量メタデータがホストに届いていません。`metadata` ブロックと `UARTRELAY_META` を確認してください。 |
+| AirPlay が有効なときだけプツプツする | PCM のアラインメントが定まっていません。stderr の `sample shift` 行を見て、shairport-sync が 48 kHz で `S32_LE` を出しているか確認してください。 |
+| `uartrelay: /dev/ttyUSB0 not available, discarding` | `kmod-usb-serial-cp210x`（または `-ch341`）がない、デバイスパスが違う、ESP32 が挿さっていない、のいずれか。音声はバッファされずに捨てられます。 |
+| リングが満杯まで上がって戻らない | 誰も消費していません。A2DP 接続が切れている（`[stat]` の `bt=`）か、想定と違うスケッチが動いています。 |
+| `opus_encode failed` | ホストの libopus がない / 合っていません。リンクするヘッダーに対してビルドし直してください。 |
 
-## Limitations and roadmap
+## 制限と今後の予定
 
-Current limitations:
+現在の制限:
 
-- **SBC only** on the Bluetooth side (the internal encoder); no aptX, LDAC or
-  AAC.
-- **48k → 44.1k linear interpolation** in the firmware: cheap, but not a
-  band-limited resampler.
-- **One speaker**, one connection, address fixed at compile time.
-- **Volume only** over AVRCP; play/pause and track metadata from the speaker
-  are not handled.
-- **No CRC** in the wire format; a corrupt length is detected and resynced,
-  a corrupt payload is not. Sequence gaps are counted.
-- **No config file** — constants and environment variables only.
-- Tested on one hardware combination (ESP32-WROOM-32 + a CP2102 adapter + one
-  stock Bluetooth speaker); other speakers negotiate their own SBC parameters.
+- Bluetooth 側は **SBC のみ**（内蔵エンコーダ）。aptX、LDAC、AAC はありません。
+- ファームウェアの **48k → 44.1k は線形補間**。安価ですが、帯域制限リサンプラでは
+  ありません。
+- **スピーカー1台**、接続1本、アドレスはコンパイル時に固定。
+- AVRCP は**音量のみ**。スピーカーからの再生 / 一時停止や曲情報は扱いません。
+- ワイヤフォーマットに **CRC なし**。壊れた長さは検出して再同期しますが、壊れた
+  ペイロードは検出しません。シーケンスの欠番は数えます。
+- **設定ファイルなし** — 定数と環境変数のみ。
+- 動作確認したのは1つのハードウェア構成のみ（ESP32-WROOM-32 + CP2102 アダプタ +
+  既製 Bluetooth スピーカー1台）。他のスピーカーは独自の SBC パラメータをネゴシエート
+  します。
 
-Possible next steps: a TOML/INI configuration file, a proper resampler
-(soxr/polyphase), a negotiated-parameters exchange (HELLO/CAPABILITIES), CRC
-or COBS framing, systemd unit and OpenWrt package, and a latency measurement
-harness.
+今後の候補: TOML/INI 設定ファイル、ちゃんとしたリサンプラ（soxr / ポリフェーズ）、
+ネゴシエートしたパラメータの交換（HELLO/CAPABILITIES）、CRC または COBS フレーミング、
+systemd ユニットと OpenWrt パッケージ、レイテンシ測定ハーネス。
