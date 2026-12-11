@@ -1,6 +1,6 @@
 # 設定とトラブルシューティング
 
-[README](../README.md) にも [architecture.md](architecture.md) / [protocol.md](protocol.md) にも書いていないすべて: 定数と環境変数の完全なリファレンス、OpenWrt 向けクロスビルド、症状別の表、そして現在の制限。
+クイックスタートと音源レシピは [README](../README.md)、仕組みは [architecture.md](architecture.md)、ワイヤフォーマットは [protocol.md](protocol.md)。この文書はその先: 定数と環境変数の完全なリファレンス、OpenWrt 向けクロスビルド、症状別の表、そして現在の制限。
 
 ## 設定
 
@@ -34,7 +34,7 @@
 | `UART_TASK_STACK_BYTES` | 12288 | デコーダタスクのスタック |
 | シリアル | 921600 | UART0 のボーレート、8N1 |
 
-**`[stat]` の `sbc=` にはパッチ済みライブラリが必要。** 本家の ESP32-A2DP リリースは、スピーカーが `ESP_A2D_AUDIO_CFG_EVT` でネゴシエートした内容を公開しない。`a2dp_neg_*` グローバルを公開するようローカルでパッチしたコピーと、スケッチに定義した `A2DP_NEG_DIAG` があれば、このフィールドは実際の SBC レートとビットプール範囲を報告する。どちらかが欠けると 0 を報告。パッチ済みライブラリが別のシンボル名を公開している場合は、スケッチ側で合わせる。
+**`[stat]` の `sbc=` にはパッチ済みライブラリが必要。** 本家の ESP32-A2DP リリースは、スピーカーが `ESP_A2D_AUDIO_CFG_EVT` でネゴシエートした内容を公開しない。`patches/esp32-a2dp-neg-diag.patch`（`a2dp_neg_*` グローバルを公開）と `-DA2DP_NEG_DIAG` 付きビルドがあれば、このフィールドは実際の SBC レートとビットプール範囲を報告する。どちらかが欠けると 0 を報告。CI とリリースビルドでは、もう1つの `patches/esp32-a2dp-volume-echo.patch`（音量エコー停止）と合わせて両パッチを自動適用する。ローカルビルドでは手で当てること。
 
 ### スピーカーの MAC アドレス
 
@@ -83,10 +83,14 @@ PulseAudio または PipeWire のパイプシンクを、2つ目の FIFO に向�
 
 ```sh
 pactl load-module module-pipe-sink \
-  file=/tmp/pcm-run/spotify.fifo format=s16le rate=44100 channels=2
+  file=/tmp/pcm-run/spotify.fifo format=s16le rate=44100 channels=2 \
+  sink_name=uart_bridge sink_properties=device.description=UART_Bridge
+pactl set-sink-volume uart_bridge 70%   # 上限の目安。環境に合わせて調整
 ```
 
-アプリの出力がブリッジをオーバードライブしそうなら、シンクの音量を制限する。
+Spotify 再生中のスピーカー音量は固定 64（`SPOTIFY_AMP_VOL`）で、音量調整はアプリのスライダーが PCM をスケーリングすることで行う。PulseAudio の音量はキュービックカーブで表示パーセントと振幅が比例しない（50 % で振幅約 1/8、約 −18 dB）ため、スライダーの見た目より効きが強い。アプリがフルスケールで送るとオーバードライブしやすいので、上記のようにシンク音量へ上限をかけておく。
+
+FIFO は音源ごとに別々にする（AirPlay PCM / メタデータ / Spotify の 3 本）。同じ FIFO を共有すると形式の違うデータが混ざってノイズや無音になる。
 
 ## OpenWrt 向けクロスコンパイル
 
@@ -113,6 +117,9 @@ opkg install kmod-usb-serial kmod-usb-serial-cp210x    # CH340: kmod-usb-serial-
 
 | 症状 | 考えられる原因 |
 | --- | --- |
+| プツプツする / 途切れる | リングのアンダーラン。`[stat]` の `ring=` が 0 付近に張り付いていないか、`ur=` が増えていないか確認。ペーシングは目標 24576 バイトに対して +1 % / −0.5 % で補正するので通常は数十秒で回復方向に向かう（v0.2.1 実測: リング約 10〜19 KB、レート 1.004〜1.009、プツプツなし）。回復しない場合はホスト負荷、USB-UART の品質、ボーレート（921600 が CP2102 実測上限。これ以上は成立しない）を疑う。 |
+| 音量が勝手に上下する / 暴れる | スピーカーの音量通知をライブラリがエコーバックし、絶対音量コマンドの送信者が2つになっている。リリース／CI ビルドには volume-echo パッチ適用済み。ローカルビルドでは `patches/esp32-a2dp-volume-echo.patch` を当てる。 |
+| 音が大きすぎる | 音量フレーム未受信の間は `DEFAULT_VOL`（16/127）が適用される。AirPlay ならスライダーを一度動かす（上限 44、既定 22）。Spotify は固定 64 なので、シンク音量上限を下げる（キュービックカーブ注意、上記 Spotify 節）。 |
 | `[cfg] speaker MAC unset` が出て `bt=unset` のまま | スピーカーのアドレスが未設定。`uartrelay --set-speaker ...` で設定するか、`SPEAKER_ADDR` に書いてビルドする。 |
 | 音が出ず、`[bt] searching` のまま | アドレスは設定されているが接続できない。スピーカーがペアリングモードでない、範囲外、またはアドレスが違う（`[cfg] speaker=...` の行で確認）。スーパーバイザは 15 秒ごとに再試行する。 |
 | 音は出るがノイズまじりで途切れ、リングが 32768 に張り付く | ESP32 コア 3.x でビルドしたファームウェア。2.0.17 を使う。 |
@@ -135,5 +142,7 @@ opkg install kmod-usb-serial kmod-usb-serial-cp210x    # CH340: kmod-usb-serial-
 - ワイヤフォーマットに **CRC なし**。壊れた長さは検出して再同期するが、壊れたペイロードは検出しない。シーケンスの欠番は数える。
 - **設定ファイルなし** — 定数と環境変数のみ。
 - 動作確認したのは1つのハードウェア構成のみ（ESP32-WROOM-32 + CP2102 アダプタ + 既製 Bluetooth スピーカー1台）。他のスピーカーは独自の SBC パラメータをネゴシエートする。
+- v0.2.1 で確認済み: リリース結合イメージの書き込み、`--set-speaker` の NVS 保存、Spotify 再生（耳で確認、プツプツなし）、リング約 10〜19 KB で回復、レート 1.004〜1.009、SBC 消費 176.4 KB/s と供給の一致。
+- 未測定: エンドツーエンド遅延（既知分はリング目標約 139 ms + Opus 20 ms。SBC / Bluetooth バッファ分は未測定で、合計数百 ms は推定）、長時間連続再生の安定性とアンダーラン率、ホスト側 CPU / メモリ使用量。
 
 今後の候補: TOML/INI 設定ファイル、ちゃんとしたリサンプラ（soxr / ポリフェーズ）、ネゴシエートしたパラメータの交換（HELLO/CAPABILITIES）、CRC または COBS フレーミング、systemd ユニットと OpenWrt パッケージ、レイテンシ測定ハーネス。
