@@ -38,8 +38,18 @@ UART_DEV="${UART_DEV:-/dev/ttyUSB0}"
 AIRPLAY_RATE="${AIRPLAY_RATE:-48000}"
 RUN_DIR="${RUN_DIR:-/tmp/pcm-run}"
 AIRPLAY_FIFO="${AIRPLAY_FIFO:-$RUN_DIR/pcm.fifo}"
-SPOTIFY_FIFO="${SPOTIFY_FIFO:-$RUN_DIR/spotify.fifo}"
-META_FIFO="${META_FIFO:-$RUN_DIR/meta.fifo}"
+# Accept either this script's names (SPOTIFY_FIFO/META_FIFO) or the
+# relay's own UARTRELAY_* names, then export the UARTRELAY_* forms:
+# the relay only reads those, so without this a non-default RUN_DIR
+# (or FIFO override) silently fell back to /tmp/pcm-run/... in the
+# relay while shairport/PipeWire wrote to the custom paths.
+SPOTIFY_FIFO="${SPOTIFY_FIFO:-${UARTRELAY_SPOTIFY_FIFO:-$RUN_DIR/spotify.fifo}}"
+META_FIFO="${META_FIFO:-${UARTRELAY_META:-$RUN_DIR/meta.fifo}}"
+export UARTRELAY_SPOTIFY_FIFO="$SPOTIFY_FIFO"
+export UARTRELAY_META="$META_FIFO"
+export UARTRELAY_LAST_VOL="${UARTRELAY_LAST_VOL:-$RUN_DIR/last-vol}"
+# UARTRELAY_AIRPLAY_FORMAT / UARTRELAY_DUMP, if set by the caller,
+# pass through untouched (exported variables are inherited).
 LOG="${LOG:-$RUN_DIR/relay.log}"
 LOG_MAX_KB="${LOG_MAX_KB:-256}"
 RESTART_DELAY="${RESTART_DELAY:-3}"

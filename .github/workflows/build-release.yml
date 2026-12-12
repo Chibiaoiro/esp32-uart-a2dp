@@ -61,6 +61,11 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             build-essential pkg-config libopus-dev file
 
+      - name: Run host unit tests
+        run: |
+          set -euo pipefail
+          make -C host test
+
       - name: Build uartrelay (x86_64, glibc)
         run: |
           set -euo pipefail

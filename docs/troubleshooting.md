@@ -21,7 +21,7 @@
 | `DEFAULT_AIRPLAY_VOL` | 22 | 最初のスライダーイベントまでの音量 |
 | `SPOTIFY_AMP_VOL` | 64 | Spotify 再生中の固定スピーカー音量 |
 
-環境変数: `UARTRELAY_SPOTIFY_FIFO`、`UARTRELAY_META`、`UARTRELAY_DUMP`（フレーム化したストリームをファイルに書き出す。デバッグ用）。
+環境変数: `UARTRELAY_AIRPLAY_FORMAT`（`s16` で S16_LE 固定。未設定は s32 自動判定）、`UARTRELAY_SPOTIFY_FIFO`、`UARTRELAY_META`、`UARTRELAY_LAST_VOL`（音量の永続化ファイルのパス。既定 `/tmp/pcm-run/last-vol`）、`UARTRELAY_DUMP`（フレーム化したストリームをファイルに書き出す。デバッグ用）。
 
 **ファームウェア（`firmware/esp32_uart_a2dp/esp32_uart_a2dp.ino`）**
 
@@ -95,7 +95,7 @@ FIFO は音源ごとに別々にする（AirPlay PCM / メタデータ / Spotify
 
 ## OpenWrt 向けクロスコンパイル
 
-OpenWrt ではルーター上に `libopus` が必要。ビルドホストでデーモンをクロスコンパイルするか、ルーター自身で `gcc` と `opkg` の `libopus-dev` を使ってコンパイルする。
+リリースの arm64 バイナリは静的 musl リンク済みで、ルーター上に `libopus` は不要です。ソースからビルドする場合は、ビルドホストでデーモンをクロスコンパイルするか、ルーター自身で `gcc` と `opkg` の `libopus-dev` を使ってコンパイルします。
 
 クロスツールチェーンはどれでも動く。aarch64 musl 向けの `zig cc` の例は Makefile の先頭にある:
 

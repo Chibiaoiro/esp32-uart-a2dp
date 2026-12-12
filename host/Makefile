@@ -13,7 +13,7 @@ CC          ?= cc
 PREFIX      ?= /usr
 
 CFLAGS      ?= -O2 -g
-CFLAGS      += -std=gnu99 -Wall -Wextra -pthread
+CFLAGS      += -std=gnu11 -Wall -Wextra -pthread
 CFLAGS      += $(OPUS_CFLAGS)
 
 # libopus headers live in /usr/include/opus on Debian/Ubuntu and in
@@ -38,4 +38,4 @@ test: test_align.c align.h
 clean:
 	rm -f uartrelay test_align
 
-.PHONY: all install clean
+.PHONY: all install clean test
