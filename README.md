@@ -89,7 +89,7 @@ ffmpeg -re -i song.mp3 -ac 2 -ar 48000 -f s32le /tmp/pcm-run/pcm.fifo
 
 | 音源 | FIFO（既定） | 形式 |
 | --- | --- | --- |
-| AirPlay | 起動時引数、例 `/tmp/pcm-run/pcm.fifo` | s32 ステレオ、48 kHz |
+| AirPlay | 起動時引数、例 `/tmp/pcm-run/pcm.fifo` | s16le ステレオ、48 kHz（`UARTRELAY_AIRPLAY_FORMAT=s16`） |
 | AirPlay メタデータ | `$UARTRELAY_META`、既定 `/tmp/pcm-run/meta.fifo` | shairport-sync メタデータ |
 | Spotify | `$UARTRELAY_SPOTIFY_FIFO`、既定 `/tmp/pcm-run/spotify.fifo` | s16le ステレオ、44.1 kHz |
 
@@ -97,7 +97,7 @@ ffmpeg -re -i song.mp3 -ac 2 -ar 48000 -f s32le /tmp/pcm-run/pcm.fifo
 
 ### AirPlay（shairport-sync）
 
-shairport-sync は 32 bit ステレオ PCM をパイプに流し、音量はサンプルをスケーリングせずメタデータ（`pvol`）で報告させます。
+shairport-sync は 16 bit ステレオ PCM をパイプに流し、音量はサンプルをスケーリングせずメタデータ（`pvol`）で報告させます。
 
 ```conf
 general = {
@@ -108,7 +108,8 @@ general = {
 pipe = {
     name = "/tmp/pcm-run/pcm.fifo";
     output_rate = 48000;
-    output_format = "S32_LE";
+    output_format = "S16_LE";
+    output_channels = 2;
 };
 
 metadata = {
@@ -117,7 +118,7 @@ metadata = {
 };
 ```
 
-`output_rate` と `output_format` は明示的に固定してください。そうしないと shairport-sync は入力素材のフォーマットや既定値（Classic AirPlay では S16_LE / 44100）を選びます。s32 の中で 16 bit サンプルがどのバイト位置にあるかは素材ごとに変わり得ますが、リレーがブロックごとに自動判定（アラインメント自動検出）します。
+`output_rate` / `output_format` / `output_channels` は明示的に固定し、リレーは `UARTRELAY_AIRPLAY_FORMAT=s16` で起動してください。s32 コンテナでは 16 bit サンプルのバイト位置（アラインメント）が素材ごとに変わり、再生中にも切り替わってノイズの原因になりました（YouTube の AirPlay で実測）。S16_LE に固定すればアラインメント自体が存在しません。環境変数を付けない場合は従来の s32 自動判定モードで動きます（判定は硬化済みですが、S16 固定が推奨です）。
 
 音量は iPhone のスライダー（−30 dB … 0 dB）をスピーカー音量 0 … 44 にマッピングします（上限 44、既定 22）。スピーカーは目盛りの 3 分の 1 でも十分大きいため、実用的な小音量域だけを使っています。最後の値は `/tmp/pcm-run/last-vol` に保存され、再起動後も復元されます。
 
@@ -149,7 +150,7 @@ pactl set-sink-volume uart_bridge 70%   # 上限の目安。環境に合わせ�
 | スピーカーに接続しない | MAC アドレス違い、ペアリングモードでない、範囲外。`[cfg] speaker=...` の行で設定値を確認し、`--set-speaker` し直す。コア 3.x でビルドしたファームウェアは消費レートが合わずリングが満杯に張り付くので、必ず core 2.0.17（リリースバイナリは対応済み） |
 | 音量が勝手に上下する / 暴れる | スピーカーの音量通知をライブラリがエコーバックして二重にコマンドを送る既知の問題。リリースバイナリと CI ビルドには volume-echo パッチ適用済み。ソースからビルドする場合は `patches/` の適用を忘れないこと |
 | `[cfg] speaker MAC unset`、`bt=unset` | スピーカー未設定。クイックスタート手順 3 を実行 |
-| AirPlay のときだけノイズ | shairport-sync が 48 kHz / `S32_LE` で出しているか確認。stderr の `sample shift` 行でアラインメント判定の様子が見える |
+| AirPlay のときだけノイズ | shairport-sync が 48 kHz / `S16_LE` / 2ch に固定され、リレーが `UARTRELAY_AIRPLAY_FORMAT=s16` で起動しているか確認（起動ログに `(s16)` と出る）。s32 自動判定モードでは stderr の `sample shift` 行で判定の様子が見える |
 
 その他の症状・設定リファレンスは [docs/troubleshooting.md](docs/troubleshooting.md) にまとめています。
 

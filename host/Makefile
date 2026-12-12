@@ -25,14 +25,17 @@ LDLIBS      += $(OPUS_LIBS) -lm -pthread
 
 all: uartrelay
 
-uartrelay: uartrelay.c
+uartrelay: uartrelay.c align.h
 	$(CC) $(CFLAGS) -o $@ uartrelay.c $(LDFLAGS) $(LDLIBS)
 
 install: uartrelay
 	install -d $(DESTDIR)$(PREFIX)/bin
 	install -m 0755 uartrelay $(DESTDIR)$(PREFIX)/bin/uartrelay
 
+test: test_align.c align.h
+	$(CC) -O2 -Wall -Wextra -o test_align test_align.c && ./test_align
+
 clean:
-	rm -f uartrelay
+	rm -f uartrelay test_align
 
 .PHONY: all install clean

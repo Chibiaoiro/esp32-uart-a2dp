@@ -1,50 +1,103 @@
-/*
- * uartrelay - Opus relay from host audio FIFOs to the ESP32 A2DP bridge.
- *
- * Part of esp32-uart-a2dp-bridge. Runs on the audio host (OpenWrt router,
- * Raspberry Pi, or any Linux box) and turns PCM arriving on one or two named
- * FIFOs into Opus over a high-speed UART, for the companion firmware in
- * firmware/esp32_uart_a2dp.
- *
- *   AirPlay   shairport-sync, s32/48k   ->  $1 FIFO ---------\
- *   Spotify   PA/PipeWire pipe-sink,     ->  spotify FIFO ----> select -> encode
- *             s16le/44.1k                                       -> frame -> UART
- *                                                                   ^      |
- *   shairport 'pvol' metadata -> meta FIFO -> volume frame ---------|      |
- *   ESP32 "[stat]" ring level --------------------- feedback trim --------'
- *
- * Design notes (details in README.md and docs/protocol.md):
- *
- *  - Output stage is Opus, 48 kHz stereo, 20 ms frames, 256 kbps. Raw
- *    48k/16-bit stereo PCM (192 KB/s) does not fit in 921600 bps; Opus
- *    needs about 35 % of the line budget.
- *  - Both source FIFOs are drained continuously, so a writer never blocks
- *    and a switch never replays stale audio. The active source is chosen
- *    by per-block energy: the first one with signal wins, and 1.5 s of
- *    silence on the active source hands over to the other.
- *  - The UART has no clock line. Playback is paced to real time by a token
- *    bucket, and the rate is trimmed toward a ~75 %-full ESP32 ring using
- *    the ring level the firmware reports. That absorbs the crystal
- *    difference between the host and the ESP32 without dropping audio.
- *  - AirPlay volume (shairport-sync 'pvol' metadata, dB) is forwarded as an
- *    AVRCP absolute-volume frame. PCM is never scaled here.
- *
- * Usage: uartrelay <airplay-fifo> [serial-device] [airplay-rate]
- *        uartrelay --set-speaker AA:BB:CC:DD:EE:FF [serial-device]
- *        uartrelay --clear-speaker [serial-device]
- *
- * The --set-speaker / --clear-speaker modes do not stream: they send the one
- * A5 5D control frame, wait for the ESP32's acknowledgement and exit. They
- * let a prebuilt firmware image be pointed at a speaker without editing
- * SPEAKER_ADDR and rebuilding; the address is kept in the device's NVS.
- *
- * Environment:
- *   UARTRELAY_SPOTIFY_FIFO  second input FIFO  (default /tmp/pcm-run/spotify.fifo)
- *   UARTRELAY_META          metadata FIFO      (default /tmp/pcm-run/meta.fifo)
- *   UARTRELAY_DUMP          also write the framed UART stream to this file
- *
- * Build: see host/Makefile (needs libopus and pthreads).
- */
+// uartrelay v9.3 — dual-source PCM FIFO relay to the ESP32 bridge
+// (Opus output, wire format v3 for prod6b firmware).
+// over USB serial, plus iPhone AirPlay slider -> AVRCP volume.
+//
+// v9.3 (2026-12-12): AirPlay static root-cause fix. shairport-sync
+// can switch s32 sample alignment mid-session (C -> B observed on
+// YouTube AirPlay); v9.2 needed 8 blocks to follow and its 1 s
+// silence-unlock re-detected A on an A/B-ambiguous quiet block.
+// Two layers now: (1) pin shairport pipe output to S16_LE/48 kHz
+// (pipe.output_format/output_rate/output_channels) and run with
+// UARTRELAY_AIRPLAY_FORMAT=s16 — no alignment exists to get wrong;
+// (2) the s32 auto detector (align.h) is hardened anyway: mutually
+// exclusive candidates (A is never picked when B fits), no silence
+// unlock, immediate switch on fit collapse, and ambiguous /
+// transition blocks are muted instead of wrongly extracted.
+//
+// v9.2 (2026-12-12): alignment-detector hysteresis. Quiet blocks
+// are structurally ambiguous (tiny format-B samples also fit A;
+// A always fits B), and the priority-only picker flapped
+// 16 -> 8 -> 0 -> 8 mid-session, each wrong extraction bursting
+// static. Now: fits are counted over both channels; once locked,
+// the shift NEVER switches while the current shift still fits
+// the block — a switch requires the current fit to collapse
+// plus 8 consecutive unanimous blocks for the new shift. A
+// >=1 s silence gap unlocks, so pause/resume/track changes
+// re-detect in 2 blocks as before.
+//
+// v9.0 (2026-12-10): ESP32 ring-level feedback pacing. Open-loop
+// 1.0x pacing let jitter drain the ESP32 ring to empty (rmin=0,
+// underruns growing = slight pops) with no recovery. Now the
+// relay reads the ESP32 [stat] lines back over the same UART
+// (serial opened O_RDWR, RX parsed in the main loop, never
+// blocking writes) and trims the pacing rate toward a half-full
+// ring (target 16384/32768): rate = clamp(1.0 + (target-ring)/
+// 32768*0.08, 0.98, 1.02), applied as block cost = dur/rate.
+// No stat for >30 s -> rate 1.0 fallback. Prebuffer burst credit
+// 0.10 s -> 0.15 s on serial open / source switch so the ring
+// fills toward target quickly, then feedback takes over.
+//
+// v8.8 (2026-12-10): volume-after-reset fix. The relay used to
+// forget the last slider volume on restart (g_last_vol = -1) and
+// send nothing on serial open, so after a relay/ESP32 restart the
+// speaker amp stayed at its previous absolute volume (e.g.
+// Spotify's 64) regardless of the slider — "still loud". Now the
+// last AirPlay volume is persisted to /tmp/pcm-run/last-vol
+// (written on every pvol change, read at startup, default 22),
+// and apply_source_volume always sends a volume frame on serial
+// open / source switch (Spotify: 64, otherwise last slider vol).
+//
+// v8.7 (2026-12-10): -6 dB gain (x0.5 in opus_push, both paths)
+// for peak headroom — Opus preserves full-scale peaks that ADPCM
+// softened, and the Onyx amp was too loud even at vol 3/127.
+// Pacing burst 0.15 s -> 0.10 s to reduce ESP32 ring flooding.
+//
+// v8.6 (2026-12-10): output stage is Opus (48 kHz stereo,
+// 256 kbps, 20 ms frames) instead of IMA-ADPCM. AirPlay s16 is
+// encoded directly; Spotify s16/44.1k is resampled to 48 kHz
+// first. Wire format v3: 0xA5 0x5C <seq> <len lo> <len hi>
+// <Opus packet>; volume frame 0xA5 0x5B <vol> unchanged.
+//
+// v8.5 (2026-12-10): AirPlay and Spotify get separate FIFOs.
+// Until v8.4 both wrote /tmp/pcm-run/pcm.fifo: shairport emits
+// s32/48kHz with variable sample alignment (A/B/C, see detector),
+// PulseAudio's pipe-sink (Soloist) emitted s32le/48kHz format B
+// whose quiet passages also fit A/C — the alignment detector
+// flapped and extraction gain jumped 256x ("sometimes jumps
+// loud"), and interleaved writes garbled audio. Now:
+//   AirPlay: argv[1] FIFO, s32/48kHz, alignment detection +
+//            alignment detection (unchanged from v8.4).
+//   Spotify: /tmp/pcm-run/spotify.fifo (UARTRELAY_SPOTIFY_FIFO),
+//            s16le stereo 44.1kHz KNOWN format — no detection;
+//            resampled 44.1k -> 48k for Opus. PA config must
+//            be: module-pipe-sink file=.../spotify.fifo
+//            format=s16le rate=44100 channels=2 (plus the sink
+//            volume cap for Soloist's overdriven output).
+// Source selection by per-block energy: the active source feeds
+// the serial link; the inactive one is drained/discarded (writers
+// never block, no stale backlog) but its energy is measured.
+// Switch when the active source has been silent (no nonzero-
+// energy block) >= 1.5 s and the other source has energy; first
+// energy wins when none is active. On switch: stream_reset,
+// log, and set speaker amp volume (Spotify: 64/127; AirPlay:
+// last slider volume). AirPlay pvol frames are only sent while
+// AirPlay is active (g_last_vol is always recorded).
+//
+// v8.4 pacing kept: token bucket, block duration per active
+// source. PA pipe-sink bursts (no hardware clock); shairport
+// already paces and the bucket is transparent to it.
+//
+// Volume path: shairport-sync 'pvol' metadata (first field is
+// dB: 0 = full, -30 = slider bottom, -144 = muted) via
+// /tmp/pcm-run/meta.fifo (UARTRELAY_META). Requires in
+// shairport-sync.conf:
+//   metadata = { enabled = "yes"; pipe_name = "/tmp/pcm-run/meta.fifo"; };
+// PCM is never scaled here; shairport must run with
+// general.ignore_volume_control = "yes".
+//
+// Usage: uartrelay <airplay-fifo> [serial-dev] [airplay-rate]
+// While the serial device is missing or a write fails, both
+// FIFOs are drained and discarded so writers never block.
 #include <errno.h>
 #include <fcntl.h>
 #include <signal.h>
@@ -60,10 +113,11 @@
 #include <poll.h>
 #include <pthread.h>
 #include <opus.h>
+#include "align.h"
 
 // ---- serial ----
 static int open_serial(const char *dev) {
-  // O_RDWR: RX carries ESP32 [stat] lines for ring-level
+  // O_RDWR (v9.0): RX carries ESP32 [stat] lines for ring-level
   // feedback. cfmakeraw below disables echo/flow-control, so RX
   // bytes are never echoed back into the ESP32 frame parser.
   int fd = open(dev, O_RDWR | O_NOCTTY | O_NONBLOCK);
@@ -138,139 +192,6 @@ static double now_s(void) {
   return (double)ts.tv_sec + (double)ts.tv_nsec / 1e9;
 }
 
-// ---- speaker MAC configuration (one-shot, no streaming) ----------------
-// The ESP32 resolves its speaker address as: NVS -> compile-time
-// SPEAKER_ADDR -> unset (idle). This mode writes the NVS half, so a release
-// .bin works without a rebuild. The frame is the same wire format as the
-// audio path; the device answers with an ASCII [cfg] line on the same UART.
-#define FRAME_TYPE_CFG 0x5D
-#define CFG_FRAME_LEN 9  // A5 5D + 6 MAC bytes + XOR of those 6
-#define CFG_WAIT_S 10.0  // listen window for the [cfg] line
-#define CFG_RESEND_S 3.0 // repeat the (idempotent) frame while waiting
-
-static void usage(const char *prog) {
-  fprintf(stderr,
-          "usage: %s <airplay-fifo> [serial-dev] [airplay-rate]\n"
-          "       %s --set-speaker <AA:BB:CC:DD:EE:FF> [serial-dev]\n"
-          "       %s --clear-speaker [serial-dev]\n"
-          "\n"
-          "  --set-speaker    store the speaker's Bluetooth address in the\n"
-          "                   ESP32's NVS and restart it (stop the relay\n"
-          "                   first: it owns the port while streaming)\n"
-          "  --clear-speaker  forget the stored address (the device falls\n"
-          "                   back to the value compiled into the firmware)\n"
-          "\n"
-          "  --set-speaker 00:00:00:00:00:00 is the same as --clear-speaker.\n",
-          prog, prog, prog);
-}
-
-static int hex_nibble(int c) {
-  if (c >= '0' && c <= '9') return c - '0';
-  if (c >= 'a' && c <= 'f') return c - 'a' + 10;
-  if (c >= 'A' && c <= 'F') return c - 'A' + 10;
-  return -1;
-}
-
-// "AA:BB:CC:DD:EE:FF", also accepting '-' '.' or nothing between octets.
-// Returns 0 on success, -1 on a malformed or short address.
-static int mac_parse(const char *s, uint8_t out[6]) {
-  int n = 0;
-  while (*s) {
-    while (*s == ':' || *s == '-' || *s == '.') s++;
-    if (!*s) break;
-    int hi = hex_nibble((unsigned char)s[0]);
-    int lo = hex_nibble((unsigned char)s[1]);  // '\0' -> -1
-    if (hi < 0 || lo < 0 || n >= 6) return -1;
-    out[n++] = (uint8_t)((hi << 4) | lo);
-    s += 2;
-  }
-  return n == 6 ? 0 : -1;
-}
-
-static void mac_format(const uint8_t mac[6], char out[18]) {
-  snprintf(out, 18, "%02X:%02X:%02X:%02X:%02X:%02X", mac[0], mac[1], mac[2],
-           mac[3], mac[4], mac[5]);
-}
-
-static int mac_is_zero(const uint8_t mac[6]) {
-  for (int i = 0; i < 6; i++)
-    if (mac[i]) return 0;
-  return 1;
-}
-
-// Send the frame, listen for "[cfg] ok" / "[cfg] err". Returns 0 acked,
-// 1 local or device error, 2 sent but no answer within CFG_WAIT_S.
-static int send_speaker_config(const uint8_t mac[6], const char *dev) {
-  char mac_s[18];
-  mac_format(mac, mac_s);
-  int fd = open_serial(dev);
-  if (fd < 0) {
-    fprintf(stderr, "uartrelay: cannot open %s: %s\n", dev, strerror(errno));
-    return 1;
-  }
-  uint8_t frame[CFG_FRAME_LEN] = {0xA5, FRAME_TYPE_CFG, 0, 0, 0, 0, 0, 0, 0};
-  memcpy(frame + 2, mac, 6);
-  for (int i = 0; i < 6; i++) frame[8] ^= mac[i];
-  fprintf(stderr, "uartrelay: %s %s on %s\n",
-          mac_is_zero(mac) ? "clearing speaker" : "setting speaker", mac_s,
-          dev);
-
-  char line[256];
-  size_t len = 0;
-  double t0 = now_s();
-  double next_send = t0;
-  int rc = 2;
-  while (now_s() - t0 < CFG_WAIT_S) {
-    double now = now_s();
-    if (now >= next_send) {
-      // Repeat while waiting: the device may still be in its boot sequence
-      // (its UART parser starts after the Bluetooth wait when a speaker is
-      // configured but out of range), and a repeated frame is harmless.
-      if (write_all(fd, frame, sizeof(frame)) != 0) {
-        fprintf(stderr, "uartrelay: write to %s failed: %s\n", dev,
-                strerror(errno));
-        rc = 1;
-        break;
-      }
-      tcdrain(fd);
-      next_send = now + CFG_RESEND_S;
-    }
-    struct pollfd pfd = {.fd = fd, .events = POLLIN};
-    if (poll(&pfd, 1, 100) <= 0) continue;
-    char buf[256];
-    ssize_t n = read(fd, buf, sizeof(buf));
-    if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK) break;
-    for (ssize_t i = 0; i < n; i++) {
-      char c = buf[i];
-      if (c != '\n' && c != '\r') {
-        if (len < sizeof(line) - 1) {
-          line[len++] = c;
-        } else {
-          len = 0;  // overlong line (boot garbage, binary): resync
-        }
-        continue;
-      }
-      if (len == 0) continue;
-      line[len] = '\0';
-      len = 0;
-      if (!strstr(line, "[cfg]")) continue;
-      fprintf(stderr, "uartrelay: device: %s\n", line);
-      if (strstr(line, "[cfg] ok")) rc = 0;
-      else if (strstr(line, "[cfg] err")) rc = 1;
-      break;
-    }
-    if (rc != 2) break;
-  }
-  close(fd);
-  if (rc == 2)
-    fprintf(stderr,
-            "uartrelay: no [cfg] answer within %.0f s. The frame was sent; "
-            "if the device was still booting it applies when its UART "
-            "parser starts (--set-speaker again to retry).\n",
-            CFG_WAIT_S);
-  return rc;
-}
-
 // ---- streaming state ----
 static int g_sfd = -1;
 // Serial writes from the audio path (emit_frame) and the volume
@@ -281,14 +202,12 @@ static OpusEncoder *g_opus = NULL;
 static int16_t g_opus_pcm[OPUS_FRAME_SAMPLES][2];
 static int g_opus_len = 0;
 
-// Sample-alignment picker state (AirPlay only). The alignment is
-// a per-session property; two consecutive agreeing blocks switch
-// the extraction.
-static int g_shift = 0;
-static int g_pending_shift = -1;
-static int g_pending_count = 0;
-static int g_locked = 0;
-static int g_silent_blocks = 0;  // consecutive near-silent blocks
+// Sample-alignment detector state (AirPlay s32 auto mode only;
+// see align.h). In s16 mode (UARTRELAY_AIRPLAY_FORMAT=s16, paired
+// with shairport pipe output_format = "S16_LE") there is no
+// alignment to detect.
+static AlignState g_align;
+static int g_airplay_s16 = 0;
 
 // resampler state (input rate -> 48k linear interpolation)
 static int16_t g_prev_l = 0, g_prev_r = 0;
@@ -360,7 +279,7 @@ static int rs_push(int16_t l, int16_t r, int in_rate) {
   return 0;
 }
 
-// ---- input pacing (token bucket + ring-level feedback) ----
+// ---- input pacing (v8.4 token bucket + v9.0 level feedback) ----
 // Pace active-source block processing to real time: credit
 // refills at wall-clock rate up to PACE_BURST_S, each 512-frame
 // block costs its duration. After silence/switch the full credit
@@ -368,27 +287,27 @@ static int rs_push(int16_t l, int16_t r, int in_rate) {
 // steady state the relay is the clock and pipe backpressure
 // paces the writer.
 //
-// Open-loop pacing has no recovery when jitter drains the ESP32
-// ring (pops on the empty side). The ESP32 prints a [stat] line
-// every ~10 s on the same UART; serial_rx_poll() parses the ring
-// level and trims the pacing rate toward a three-quarter-full
-// ring. rate > 1 sends faster (eats relay-side backlog into the
-// ring); rate < 1 holds back (backlog builds relay-side / pipe
-// backpressure). Sustained >1 is bounded by writer supply, so
-// this only redistributes buffering.
+// v9.0: open-loop 1.0x pacing has no recovery when jitter drains
+// the ESP32 ring (pops on the empty side). The ESP32 prints a
+// [stat] line every ~10 s on the same UART; serial_rx_poll()
+// parses the ring level and trims the pacing rate toward a
+// half-full ring. rate > 1 sends faster (eats relay-side
+// backlog into the ring); rate < 1 holds back (backlog builds
+// relay-side / pipe backpressure). Sustained >1 is bounded by
+// writer supply, so this only redistributes buffering.
 #define PACE_BURST_S 0.15
 static double g_pace_credit = PACE_BURST_S;
 static struct timespec g_pace_last;
 static int g_pace_init = 0;
 
 #define FB_RING_CAP 32768
-// Target 75 % (drops on the empty side are audible; the full side
-// is safe with drop-oldest) and a gentle gain. A stronger loop
-// (+-2 % authority over the 10 s stat interval) could move 35 KB
-// per interval — more than the ring holds — and limit-cycled
-// full<->empty (observed 31752 -> 3536 -> 28336 ...). Gain 0.02
-// with clamp [0.995, 1.01] caps one interval's correction at
-// ~17 KB fill / ~9 KB drain, asymmetric toward staying full.
+// v9.1: target 75% (pops are empty-side; full side is safe with
+// drop-oldest) and gentler gain. v9.0's +-2% authority over the
+// 10 s stat interval could move 35 KB per interval — more than
+// the ring holds — so the level limit-cycled full<->empty
+// (observed 31752 -> 3536 -> 28336 ...). Gain 0.02 with clamp
+// [0.995, 1.01] caps one interval's correction at ~17 KB fill /
+// ~9 KB drain, asymmetric toward staying full.
 #define FB_RING_TARGET 24576
 #define FB_STALE_S 30.0
 static double g_fb_rate = 1.0;      // pacing rate trim from ring level
@@ -437,7 +356,7 @@ static void pace_block(double block_dur) {
   clock_gettime(CLOCK_MONOTONIC, &g_pace_last);
 }
 
-// ---- ESP32 [stat] feedback ----
+// ---- ESP32 [stat] feedback (v9.0) ----
 // Nonblocking drain of serial RX, called once per main-loop
 // iteration. Parses complete lines for "[stat] ... ring=N/CAP"
 // and updates the pacing trim. Runs only in the main loop (the
@@ -487,10 +406,7 @@ static void stream_reset(void) {
   g_in_count = 0;
   g_out_count = 0;
   g_prev_l = g_prev_r = 0;
-  g_pending_shift = -1;
-  g_pending_count = 0;
-  g_locked = 0;  // re-detect the alignment quickly on a new stream
-  g_silent_blocks = 0;
+  align_reset(&g_align);  // re-detect alignment on a new stream
   pace_reset();  // fresh stream may prebuffer the ESP32 ring
   // Restart the encoder so the decoder gets a clean stream start.
   if (g_opus) opus_encoder_ctl(g_opus, OPUS_RESET_STATE);
@@ -591,10 +507,10 @@ static void handle_meta_item(const char *item) {
   // Payload: the first field is the AirPlay volume in dB on this
   // shairport build (0 dB = full, -30 dB = bottom of the slider,
   // -144 = muted) — NOT a 0.0-1.0 fraction. Map the dB range
-  // [-30, 0] onto [0, VOL_CAP]: a typical speaker is already too loud at
+  // [-30, 0] onto [0, VOL_CAP]: the Onyx is already too loud at
   // ~1/3 of its range, so the full slider is stretched over the
-  // quiet band people actually listen in. The speaker's own buttons
-  // can still go above the cap.
+  // quiet band the user actually listens in (2026-12-09 request).
+  // The speaker's own buttons can still go above the cap.
   double db = strtod((const char *)raw, NULL);
   const double VOL_CAP = 44.0;
   int vol;
@@ -690,7 +606,9 @@ static void *meta_thread(void *arg) {
 // neither shairport nor PA pipe-sink dithers silence.)
 #define ENERGY_MIN_NONZERO 32
 
+static int spotify_block_energy(const uint8_t *pcm);
 static int airplay_block_energy(const uint8_t *pcm) {
+  if (g_airplay_s16) return spotify_block_energy(pcm);  // same s16 layout
   int nonzero = 0;
   for (int j = 0; j < 512; j++) {
     uint32_t uw = (uint32_t)pcm[j * 8 + 0] | ((uint32_t)pcm[j * 8 + 1] << 8) |
@@ -719,91 +637,32 @@ static int block_energy(int src, const uint8_t *pcm) {
 // ---- active-source block processing ----
 // Returns 0 ok, -1 on serial write failure.
 static int process_airplay_block(const uint8_t *pcm) {
-  // Determine the bit alignment of the sample inside each 32-bit
-  // container STRUCTURALLY (the alignment follows the source
-  // material and can change at every pause / resume / track
-  // change, so this runs on every block):
-  //   A: word == (int16)word for ~all samples       -> shift 0
-  //   C: low half of every word is exactly zero     -> shift 16
-  //   B: top byte is the sign extension of bit 23   -> shift 8
-  // Fits are counted over BOTH channels (1024 samples).
-  //
-  // v9.2 hysteresis: these fits overlap on quiet material (A
-  // always fits B; tiny B samples also fit A), so a priority-only
-  // pick flaps mid-session and every wrong extraction is a burst
-  // of static. The alignment is a per-session property, so once
-  // locked we NEVER switch while the current shift still fits
-  // the block — ambiguous quiet blocks keep the locked shift by
-  // construction. A locked switch requires the current fit to
-  // collapse plus 8 consecutive unanimous blocks (~85 ms) for
-  // the new shift. A >=1 s silence gap (pause/track boundary)
-  // unlocks, and re-detection then takes 2 blocks as before.
-  // Silent blocks never vote (zeros fit every layout).
-  {
-    int fit_a = 0, fit_b = 0, fit_c = 0, nonzero = 0;
-    for (int j = 0; j < 1024; j++) {
-      const uint8_t *p = pcm + j * 4;
-      uint32_t uw = (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
-                    ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
-      int32_t w = (int32_t)uw;
-      if (w != 0) nonzero++;
-      if (w == (int32_t)(int16_t)w) fit_a++;
-      if ((uw & 0xFFFFu) == 0) fit_c++;
-      int32_t top = w >> 24;
-      if (top == ((w & 0x800000) ? -1 : 0)) fit_b++;
+  if (g_airplay_s16) {
+    // Pinned format: shairport pipe output_format = "S16_LE",
+    // output_rate = 48000, output_channels = 2. No alignment.
+    for (int j = 0; j < 512; j++) {
+      int16_t l = (int16_t)((uint16_t)pcm[j * 4 + 0] |
+                            ((uint16_t)pcm[j * 4 + 1] << 8));
+      int16_t r = (int16_t)((uint16_t)pcm[j * 4 + 2] |
+                            ((uint16_t)pcm[j * 4 + 3] << 8));
+      if (rs_push(l, r, g_in_rate) != 0) return -1;
     }
-    const int FIT_MIN = 1014;  // of 1024, both channels
-    int fit_cur = g_shift == 0 ? fit_a : g_shift == 8 ? fit_b : fit_c;
-    if (nonzero < 32) {
-      // Near-silent: no vote. A long gap unlocks for re-detect.
-      if (++g_silent_blocks >= 94 && g_locked) {  // ~1 s at 48 kHz
-        g_locked = 0;
-        g_pending_shift = -1;
-        g_pending_count = 0;
-        fprintf(stderr, "uartrelay: alignment unlocked (silence)\n");
-      }
-    } else {
-      g_silent_blocks = 0;
-      int det = -1;
-      if (nonzero >= 128) {
-        if (fit_a >= FIT_MIN)
-          det = 0;
-        else if (fit_c >= FIT_MIN)
-          det = 16;
-        else if (fit_b >= FIT_MIN)
-          det = 8;
-      }
-      if (det < 0 || det == g_shift) {
-        if (det == g_shift) g_locked = 1;  // unanimous: (re)lock
-        g_pending_shift = -1;
-        g_pending_count = 0;
-      } else if (g_locked && fit_cur >= FIT_MIN) {
-        // Ambiguous quiet block: current shift still fits, so
-        // the priority pick is not evidence of a format change.
-        g_pending_shift = -1;
-        g_pending_count = 0;
-      } else {
-        if (det == g_pending_shift)
-          g_pending_count++;
-        else {
-          g_pending_shift = det;
-          g_pending_count = 1;
-        }
-        int need = g_locked ? 8 : 2;
-        if (g_pending_count >= need) {
-          fprintf(stderr,
-                  "uartrelay: sample shift %d -> %d (fit a=%d b=%d c=%d)\n",
-                  g_shift, det, fit_a, fit_b, fit_c);
-          g_shift = det;
-          g_locked = 1;
-          g_pending_shift = -1;
-          g_pending_count = 0;
-        }
-      }
-    }
+    return 0;
   }
-
+  // s32 auto mode: structural alignment detection (align.h).
+  // Ambiguous / transition blocks come back muted rather than
+  // wrongly extracted (wrong extraction = burst of static).
+  int prev_shift = g_align.shift;
+  AlignResult ar = align_process(&g_align, pcm);
+  if (ar.switched)
+    fprintf(stderr,
+            "uartrelay: sample shift %d -> %d (fit a=%d b=%d c=%d)\n",
+            prev_shift, ar.shift, ar.fit_a, ar.fit_b, ar.fit_c);
   for (int j = 0; j < 512; j++) {
+    if (ar.mute) {
+      if (rs_push(0, 0, g_in_rate) != 0) return -1;
+      continue;
+    }
     uint32_t uwl = (uint32_t)pcm[j * 8 + 0] |
                    ((uint32_t)pcm[j * 8 + 1] << 8) |
                    ((uint32_t)pcm[j * 8 + 2] << 16) |
@@ -812,10 +671,8 @@ static int process_airplay_block(const uint8_t *pcm) {
                    ((uint32_t)pcm[j * 8 + 5] << 8) |
                    ((uint32_t)pcm[j * 8 + 6] << 16) |
                    ((uint32_t)pcm[j * 8 + 7] << 24);
-    int32_t wl = (int32_t)uwl;
-    int32_t wr = (int32_t)uwr;
-    int16_t l = (int16_t)(wl >> g_shift);
-    int16_t rgt = (int16_t)(wr >> g_shift);
+    int16_t l = (int16_t)((int32_t)uwl >> ar.shift);
+    int16_t rgt = (int16_t)((int32_t)uwr >> ar.shift);
     if (rs_push(l, rgt, g_in_rate) != 0) return -1;
   }
   return 0;
@@ -913,35 +770,9 @@ static void switch_source(int idx) {
 }
 
 int main(int argc, char **argv) {
-  if (argc >= 2 && (!strcmp(argv[1], "-h") || !strcmp(argv[1], "--help"))) {
-    usage(argv[0]);
-    return 0;
-  }
-  // One-shot configuration modes: no FIFOs, no encoder, exit with 0/1/2.
-  if (argc >= 2 && (!strcmp(argv[1], "--set-speaker") ||
-                    !strcmp(argv[1], "--clear-speaker"))) {
-    int clear = !strcmp(argv[1], "--clear-speaker");
-    uint8_t mac[6] = {0, 0, 0, 0, 0, 0};
-    int dev_idx = 2;
-    if (!clear) {
-      if (argc < 3) {
-        usage(argv[0]);
-        return 1;
-      }
-      if (mac_parse(argv[2], mac) != 0) {
-        fprintf(stderr,
-                "uartrelay: bad MAC address '%s' (want AA:BB:CC:DD:EE:FF)\n",
-                argv[2]);
-        return 1;
-      }
-      dev_idx = 3;
-    }
-    const char *cdev = (argc > dev_idx) ? argv[dev_idx] : "/dev/ttyUSB0";
-    return send_speaker_config(mac, cdev);
-  }
-
   if (argc < 2) {
-    usage(argv[0]);
+    fprintf(stderr, "usage: %s <airplay-fifo> [serial-dev] [airplay-rate]\n",
+            argv[0]);
     return 1;
   }
   const char *dev = (argc > 2) ? argv[2] : "/dev/ttyUSB0";
@@ -953,8 +784,11 @@ int main(int argc, char **argv) {
     spotify_fifo = "/tmp/pcm-run/spotify.fifo";
 
   memset(g_src, 0, sizeof(g_src));
+  const char *afmt = getenv("UARTRELAY_AIRPLAY_FORMAT");
+  g_airplay_s16 = afmt && strcmp(afmt, "s16") == 0;
+  align_reset(&g_align);
   g_src[SRC_AIRPLAY].path = argv[1];
-  g_src[SRC_AIRPLAY].block_bytes = 512 * 8;  // s32 stereo
+  g_src[SRC_AIRPLAY].block_bytes = g_airplay_s16 ? 512 * 4 : 512 * 8;
   g_src[SRC_AIRPLAY].rate = g_in_rate;
   g_src[SRC_SPOTIFY].path = spotify_fifo;
   g_src[SRC_SPOTIFY].block_bytes = 512 * 4;  // s16 stereo
@@ -981,9 +815,10 @@ int main(int argc, char **argv) {
   opus_encoder_ctl(g_opus, OPUS_SET_BITRATE(OPUS_BITRATE));
 
   fprintf(stderr,
-          "uartrelay 9.2: airplay %s + spotify %s -> %s @921600 "
+          "uartrelay v9.3: airplay %s (%s) + spotify %s -> %s @921600 "
           "(dual-source opus 48k %dkbps, level-paced)\n",
-          g_src[SRC_AIRPLAY].path, g_src[SRC_SPOTIFY].path, dev,
+          g_src[SRC_AIRPLAY].path, g_airplay_s16 ? "s16" : "s32-auto",
+          g_src[SRC_SPOTIFY].path, dev,
           OPUS_BITRATE / 1000);
 
   // Volume thread: watches the shairport metadata pipe for pvol.

@@ -55,7 +55,7 @@ ESP32 のパーサは、スピーカーが設定済みでそのスピーカー�
 
 ### shairport-sync
 
-shairport-sync は 32 bit ステレオ PCM をパイプに流し、音量をメタデータとして報告する必要がある（サンプル自体はスケーリングしない）:
+shairport-sync は 16 bit ステレオ PCM をパイプに流し、音量をメタデータとして報告する必要がある（サンプル自体はスケーリングしない）:
 
 ```conf
 general = {
@@ -66,7 +66,8 @@ general = {
 pipe = {
     name = "/tmp/pcm-run/pcm.fifo";
     output_rate = 48000;
-    output_format = "S32_LE";
+    output_format = "S16_LE";
+    output_channels = 2;
 };
 
 metadata = {
@@ -75,7 +76,7 @@ metadata = {
 };
 ```
 
-`output_rate` と `output_format` は明示的に固定する。そうしないと shairport-sync は入力音声の最も深いフォーマットか、既定値（Classic AirPlay では S16_LE / 44100）を選ぶ。リレーは 32 bit ステレオフレームを期待している。`pipe` バックエンドはサンプル間のタイミングを持たない生 PCM を渡すので、クロックはリレーになる。
+`output_rate` / `output_format` / `output_channels` は明示的に固定し、リレーは `UARTRELAY_AIRPLAY_FORMAT=s16` で起動する。s32 コンテナではサンプルのバイト位置が素材ごと・再生中に変わり得てノイズになるため、S16_LE 固定が推奨（環境変数なしでは硬化済みの s32 自動判定モード）。`pipe` バックエンドはサンプル間のタイミングを持たない生 PCM を渡すので、クロックはリレーになる。
 
 ### Spotify
 
@@ -126,7 +127,7 @@ opkg install kmod-usb-serial kmod-usb-serial-cp210x    # CH340: kmod-usb-serial-
 | 音が遅い / 低く聞こえる | A2DP のレート不一致。`[stat]` の `sbc=` を確認し（パッチ済みライブラリと `A2DP_NEG_DIAG` が必要、上記参照）、ホストが 48 kHz にリサンプルしていることを確かめる。 |
 | リセット直後だけ非常に大きい | ESP32 が音量を忘れている。最初の音量フレームが届くまで `DEFAULT_VOL` を適用する。iPhone のスライダーを一度動かす。 |
 | 小さい、または音量が暴れる | AirPlay の音量メタデータがホストに届いていない。`metadata` ブロックと `UARTRELAY_META` を確認する。 |
-| AirPlay が有効なときだけプツプツする | PCM のアラインメントが定まっていない。stderr の `sample shift` 行を見て、shairport-sync が 48 kHz で `S32_LE` を出しているか確認する。 |
+| AirPlay が有効なときだけプツプツ／ノイズ | shairport-sync が 48 kHz / `S16_LE` / 2ch 固定で、リレーが `UARTRELAY_AIRPLAY_FORMAT=s16` 起動か確認する。s32 自動判定モードでは stderr の `sample shift` 行を見る。 |
 | `uartrelay: /dev/ttyUSB0 not available, discarding` | `kmod-usb-serial-cp210x`（または `-ch341`）がない、デバイスパスが違う、ESP32 が挿さっていない、のいずれか。音声はバッファされずに捨てられる。 |
 | リングが満杯まで上がって戻らない | 誰も消費していない。A2DP 接続が切れている（`[stat]` の `bt=`）か、想定と違うスケッチが動いている。 |
 | `opus_encode failed` | ホストの libopus がない / 合っていない。リンクするヘッダーに対してビルドし直す。 |

@@ -5,7 +5,7 @@
 ## 信号の流れ
 
 ```
-AirPlay PCM (s32, 48 kHz)  ─┐
+AirPlay PCM (s16le, 48 kHz)  ─┐
                             ├─ select by energy ─ 48 kHz stereo ─ Opus 256 kbps
 Spotify PCM (s16le, 44.1k) ─┘                                        │
                                            921600 bps UART, 20 ms frames
@@ -24,7 +24,7 @@ v0.2.1 の実機確認では、リリースの結合イメージを書き込み�
 
 | 音源 | FIFO | 形式 |
 | --- | --- | --- |
-| AirPlay | `argv[1]`、例 `/tmp/pcm-run/pcm.fifo` | s32 ステレオ、48 kHz（レートは設定可） |
+| AirPlay | `argv[1]`、例 `/tmp/pcm-run/pcm.fifo` | s16le ステレオ、48 kHz（`UARTRELAY_AIRPLAY_FORMAT=s16`、推奨）／ s32 自動判定（既定） |
 | Spotify | `$UARTRELAY_SPOTIFY_FIFO`、既定 `/tmp/pcm-run/spotify.fifo` | s16le ステレオ、44.1 kHz |
 
 FIFO は音源ごとに別々でなければならない（AirPlay PCM、AirPlay メタデータ、Spotify で 3 本。共有すると形式の違うデータが混ざる）。
@@ -35,7 +35,7 @@ FIFO は音源ごとに別々でなければならない（AirPlay PCM、AirPlay
 - 有効な音源があるとき、そちらが 1.5 秒エネルギーなしで、もう片方にエネルギーがあれば切り替える。
 - 切り替え時はエンコーダ、リサンプラー、アラインメントの状態をリセットし、デバイスのリングに新しいプリバッファバーストを入れ、その音源向けのスピーカー音量を適用する。
 
-AirPlay の PCM は 32 bit で、16 bit サンプルが未知のバイトオフセットに置かれている（音源素材が決めることで、ポーズや曲の切り替えごとに変わり得る）。リレーはブロックごとにアラインメントを構造的に判定する — `(int16)word` が収まる、下位半分がゼロ、最上位バイトが符号拡張、のいずれか — そして2ブロック連続で一致したときだけ抽出方法を切り替える。
+推奨構成では shairport-sync の pipe 出力を `S16_LE` / 48 kHz / 2ch に固定し、リレーを `UARTRELAY_AIRPLAY_FORMAT=s16` で起動する。s32 コンテナでは 16 bit サンプルのバイトオフセット（アラインメント）が素材ごとに変わり、再生中にも切り替わることが実測で分かった（YouTube の AirPlay で C→B 切り替え、誤抽出が静電気ノイズになった）。S16 固定ならアラインメント自体が存在しない。環境変数なしの s32 自動判定モードも残してあり、`host/align.h` の構造判定は硬化済み: 候補は相互排他的（B にも適合するブロックで A を選ばない）、無音でアンロックしない、適合が崩れたら即時切り替え、曖昧・遷移ブロックは誤抽出せずミュートする。合成テストは `make -C host test`。
 
 ## ホスト側のエンコードとペーシング
 
