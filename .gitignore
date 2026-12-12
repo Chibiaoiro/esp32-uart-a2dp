@@ -10,3 +10,4 @@ build/
 # editor / OS
 .DS_Store
 *.swp
+host/test_align
