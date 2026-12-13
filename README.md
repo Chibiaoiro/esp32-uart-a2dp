@@ -65,20 +65,20 @@ esptool.py --chip esp32 -p /dev/ttyUSB0 -b 921600 write_flash 0x0 esp32_uart_a2d
 
 ### 4. 音を鳴らす（プレーン PCM テスト）
 
-まず AirPlay / Spotify なしで、FIFO に直接 PCM を流して確認します。入力は s32le ステレオ 48 kHz です。
+まず AirPlay / Spotify なしで、FIFO に直接 PCM を流して確認します。入力は s16le ステレオ 48 kHz で、リレーは `UARTRELAY_AIRPLAY_FORMAT=s16` で起動します（後述の推奨構成と同じ S16 固定）。真の 32 bit の `s32le` は s32 自動判定（16 bit 素材のアラインメント判定）の対象外で、ブロックがミュートされて無音になります。
 
 ```sh
 mkdir -p /tmp/pcm-run
-./uartrelay /tmp/pcm-run/pcm.fifo /dev/ttyUSB0 48000 &
+UARTRELAY_AIRPLAY_FORMAT=s16 ./uartrelay /tmp/pcm-run/pcm.fifo /dev/ttyUSB0 48000 &
 # 440 Hz のテストトーン（小音量）を 10 秒
 ffmpeg -re -f lavfi -i sine=frequency=440:sample_rate=48000 -t 10 \
-  -ac 2 -af volume=0.1 -f s32le /tmp/pcm-run/pcm.fifo
+  -ac 2 -af volume=0.1 -f s16le /tmp/pcm-run/pcm.fifo
 ```
 
 音楽ファイルでも同じです。
 
 ```sh
-ffmpeg -re -i song.mp3 -ac 2 -ar 48000 -f s32le /tmp/pcm-run/pcm.fifo
+ffmpeg -re -i song.mp3 -ac 2 -ar 48000 -f s16le /tmp/pcm-run/pcm.fifo
 ```
 
 スピーカーから音が出れば完成です。`uartrelay` のログに約 10 秒ごとの `[stat]` 行が出て、`bt=connected` とリング残量（`ring=`、目標は 24576 バイト付近）を確認できます。AirPlay / Spotify のつなぎ方は次の「音源レシピ」へ。

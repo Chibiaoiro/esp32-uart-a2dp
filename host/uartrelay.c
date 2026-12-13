@@ -1,6 +1,12 @@
-// uartrelay v9.3 — dual-source PCM FIFO relay to the ESP32 bridge
+// uartrelay v9.3.1 — dual-source PCM FIFO relay to the ESP32 bridge
 // (Opus output, wire format v3 for prod6b firmware).
 // over USB serial, plus iPhone AirPlay slider -> AVRCP volume.
+//
+// v9.3.1: restore --set-speaker/--clear-speaker/--help (dropped by
+// the v9.2/v9.3 rewrite, present in v0.2.1); mask b64_decode's
+// accumulator (signed-overflow UB); make g_last_vol atomic (written
+// by the meta thread, read by the main loop); UARTRELAY_LAST_VOL env
+// so start-uart.sh can honour a non-default RUN_DIR.
 //
 // v9.3 (2026-12-12): AirPlay static root-cause fix. shairport-sync
 // can switch s32 sample alignment mid-session (C -> B observed on
@@ -36,6 +42,8 @@
 // No stat for >30 s -> rate 1.0 fallback. Prebuffer burst credit
 // 0.10 s -> 0.15 s on serial open / source switch so the ring
 // fills toward target quickly, then feedback takes over.
+// (Initial values; since v9.1 the target is 24576/32768 with
+// gain 0.02 and clamp [0.995, 1.01] — see FB_RING_* below.)
 //
 // v8.8 (2026-12-10): volume-after-reset fix. The relay used to
 // forget the last slider volume on restart (g_last_vol = -1) and
@@ -96,6 +104,26 @@
 // general.ignore_volume_control = "yes".
 //
 // Usage: uartrelay <airplay-fifo> [serial-dev] [airplay-rate]
+//        uartrelay --set-speaker AA:BB:CC:DD:EE:FF [serial-dev]
+//        uartrelay --clear-speaker [serial-dev]
+// The --set-speaker / --clear-speaker modes do not stream: they send
+// the one A5 5D control frame, wait for the ESP32's acknowledgement
+// and exit. They let a prebuilt firmware image be pointed at a
+// speaker without editing SPEAKER_ADDR and rebuilding (the address
+// is kept in the device's NVS). Restored in v9.3.1: the v9.2/v9.3
+// rewrite dropped them while the docs still promised them.
+//
+// Environment:
+//   UARTRELAY_AIRPLAY_FORMAT  "s16" = pinned S16_LE from shairport
+//                             (recommended); unset = s32 auto-detect
+//   UARTRELAY_SPOTIFY_FIFO    second input FIFO (default as below)
+//   UARTRELAY_META            metadata FIFO
+//   UARTRELAY_LAST_VOL        persisted AirPlay volume file
+//   UARTRELAY_DUMP            also write the framed UART stream here
+// Defaults (spotify/meta/last-vol) live under /tmp/pcm-run/;
+// integrations/openwrt/start-uart.sh exports the UARTRELAY_* names
+// derived from its RUN_DIR/SPOTIFY_FIFO/META_FIFO settings.
+//
 // While the serial device is missing or a write fails, both
 // FIFOs are drained and discarded so writers never block.
 #include <errno.h>
@@ -112,6 +140,7 @@
 #include <unistd.h>
 #include <poll.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <opus.h>
 #include "align.h"
 
@@ -190,6 +219,141 @@ static double now_s(void) {
   struct timespec ts;
   clock_gettime(CLOCK_MONOTONIC, &ts);
   return (double)ts.tv_sec + (double)ts.tv_nsec / 1e9;
+}
+
+// ---- speaker MAC configuration (one-shot, no streaming) ----------------
+// Restored from v0.2.1 (the v9.2/v9.3 rewrite dropped this mode while
+// README/docs/release notes still documented it). The ESP32 resolves
+// its speaker address as: NVS -> compile-time SPEAKER_ADDR -> unset
+// (idle). This mode writes the NVS half, so a release .bin works
+// without a rebuild. The frame is the same wire format as the audio
+// path; the device answers with an ASCII [cfg] line on the same UART.
+#define FRAME_TYPE_CFG 0x5D
+#define CFG_FRAME_LEN 9  // A5 5D + 6 MAC bytes + XOR of those 6
+#define CFG_WAIT_S 10.0  // listen window for the [cfg] line
+#define CFG_RESEND_S 3.0 // repeat the (idempotent) frame while waiting
+
+static void usage(const char *prog) {
+  fprintf(stderr,
+          "usage: %s <airplay-fifo> [serial-dev] [airplay-rate]\n"
+          "       %s --set-speaker <AA:BB:CC:DD:EE:FF> [serial-dev]\n"
+          "       %s --clear-speaker [serial-dev]\n"
+          "\n"
+          "  --set-speaker    store the speaker's Bluetooth address in the\n"
+          "                   ESP32's NVS and restart it (stop the relay\n"
+          "                   first: it owns the port while streaming)\n"
+          "  --clear-speaker  forget the stored address (the device falls\n"
+          "                   back to the value compiled into the firmware)\n"
+          "\n"
+          "  --set-speaker 00:00:00:00:00:00 is the same as --clear-speaker.\n",
+          prog, prog, prog);
+}
+
+static int hex_nibble(int c) {
+  if (c >= '0' && c <= '9') return c - '0';
+  if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+  if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+  return -1;
+}
+
+// "AA:BB:CC:DD:EE:FF", also accepting '-' '.' or nothing between octets.
+// Returns 0 on success, -1 on a malformed or short address.
+static int mac_parse(const char *s, uint8_t out[6]) {
+  int n = 0;
+  while (*s) {
+    while (*s == ':' || *s == '-' || *s == '.') s++;
+    if (!*s) break;
+    int hi = hex_nibble((unsigned char)s[0]);
+    int lo = hex_nibble((unsigned char)s[1]);  // '\0' -> -1
+    if (hi < 0 || lo < 0 || n >= 6) return -1;
+    out[n++] = (uint8_t)((hi << 4) | lo);
+    s += 2;
+  }
+  return n == 6 ? 0 : -1;
+}
+
+static void mac_format(const uint8_t mac[6], char out[18]) {
+  snprintf(out, 18, "%02X:%02X:%02X:%02X:%02X:%02X", mac[0], mac[1], mac[2],
+           mac[3], mac[4], mac[5]);
+}
+
+static int mac_is_zero(const uint8_t mac[6]) {
+  for (int i = 0; i < 6; i++)
+    if (mac[i]) return 0;
+  return 1;
+}
+
+// Send the frame, listen for "[cfg] ok" / "[cfg] err". Returns 0 acked,
+// 1 local or device error, 2 sent but no answer within CFG_WAIT_S.
+static int send_speaker_config(const uint8_t mac[6], const char *dev) {
+  char mac_s[18];
+  mac_format(mac, mac_s);
+  int fd = open_serial(dev);
+  if (fd < 0) {
+    fprintf(stderr, "uartrelay: cannot open %s: %s\n", dev, strerror(errno));
+    return 1;
+  }
+  uint8_t frame[CFG_FRAME_LEN] = {0xA5, FRAME_TYPE_CFG, 0, 0, 0, 0, 0, 0, 0};
+  memcpy(frame + 2, mac, 6);
+  for (int i = 0; i < 6; i++) frame[8] ^= mac[i];
+  fprintf(stderr, "uartrelay: %s %s on %s\n",
+          mac_is_zero(mac) ? "clearing speaker" : "setting speaker", mac_s,
+          dev);
+
+  char line[256];
+  size_t len = 0;
+  double t0 = now_s();
+  double next_send = t0;
+  int rc = 2;
+  while (now_s() - t0 < CFG_WAIT_S) {
+    double now = now_s();
+    if (now >= next_send) {
+      // Repeat while waiting: the device may still be in its boot sequence
+      // (its UART parser starts after the Bluetooth wait when a speaker is
+      // configured but out of range), and a repeated frame is harmless.
+      if (write_all(fd, frame, sizeof(frame)) != 0) {
+        fprintf(stderr, "uartrelay: write to %s failed: %s\n", dev,
+                strerror(errno));
+        rc = 1;
+        break;
+      }
+      tcdrain(fd);
+      next_send = now + CFG_RESEND_S;
+    }
+    struct pollfd pfd = {.fd = fd, .events = POLLIN};
+    if (poll(&pfd, 1, 100) <= 0) continue;
+    char buf[256];
+    ssize_t n = read(fd, buf, sizeof(buf));
+    if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK) break;
+    for (ssize_t i = 0; i < n; i++) {
+      char c = buf[i];
+      if (c != '\n' && c != '\r') {
+        if (len < sizeof(line) - 1) {
+          line[len++] = c;
+        } else {
+          len = 0;  // overlong line (boot garbage, binary): resync
+        }
+        continue;
+      }
+      if (len == 0) continue;
+      line[len] = '\0';
+      len = 0;
+      if (!strstr(line, "[cfg]")) continue;
+      fprintf(stderr, "uartrelay: device: %s\n", line);
+      if (strstr(line, "[cfg] ok")) rc = 0;
+      else if (strstr(line, "[cfg] err")) rc = 1;
+      break;
+    }
+    if (rc != 2) break;
+  }
+  close(fd);
+  if (rc == 2)
+    fprintf(stderr,
+            "uartrelay: no [cfg] answer within %.0f s. The frame was sent; "
+            "if the device was still booting it applies when its UART "
+            "parser starts (--set-speaker again to retry).\n",
+            CFG_WAIT_S);
+  return rc;
 }
 
 // ---- streaming state ----
@@ -414,16 +578,21 @@ static void stream_reset(void) {
 
 // ---- volume -> ESP32 ----
 static const char *g_meta_fifo = "/tmp/pcm-run/meta.fifo";
-// Last AirPlay slider volume 0-127. Persisted to LAST_VOL_PATH so
+// Last AirPlay slider volume 0-127. Persisted to g_last_vol_path so
 // a relay restart does not forget it; default 22 (mid quiet band)
 // when no file exists yet. Always >= 0 after load_last_vol().
+// Written by the meta thread, read by the main loop: keep it atomic.
 #define LAST_VOL_PATH "/tmp/pcm-run/last-vol"
 #define DEFAULT_AIRPLAY_VOL 22
-static int g_last_vol = DEFAULT_AIRPLAY_VOL;
+static _Atomic int g_last_vol = DEFAULT_AIRPLAY_VOL;
+// Set from UARTRELAY_LAST_VOL in main() before load_last_vol() (and
+// before the meta thread starts); start-uart.sh derives it from
+// RUN_DIR so a non-default run dir does not silently lose the value.
+static const char *g_last_vol_path = LAST_VOL_PATH;
 #define SPOTIFY_AMP_VOL 64   // speaker amp level while Spotify is active
 
 static void load_last_vol(void) {
-  FILE *f = fopen(LAST_VOL_PATH, "r");
+  FILE *f = fopen(g_last_vol_path, "r");
   if (!f) return;
   int v = -1;
   if (fscanf(f, "%d", &v) == 1 && v >= 0 && v <= 127) g_last_vol = v;
@@ -431,8 +600,12 @@ static void load_last_vol(void) {
 }
 
 static void save_last_vol(void) {
-  FILE *f = fopen(LAST_VOL_PATH, "w");
-  if (!f) return;
+  FILE *f = fopen(g_last_vol_path, "w");
+  if (!f) {
+    fprintf(stderr, "uartrelay: cannot save last volume to %s: %s\n",
+            g_last_vol_path, strerror(errno));
+    return;
+  }
   fprintf(f, "%d\n", g_last_vol);
   fclose(f);
 }
@@ -475,16 +648,21 @@ static int b64_val(int c) {
 static int b64_decode(const char *in, size_t in_len, uint8_t *out,
                       size_t out_cap) {
   size_t o = 0;
-  int acc = 0, nbits = 0;
+  unsigned acc = 0;
+  int nbits = 0;
   for (size_t i = 0; i < in_len; i++) {
     int v = b64_val((unsigned char)in[i]);
     if (v < 0) continue;  // skips '\n' and '=' padding
-    acc = (acc << 6) | v;
+    acc = (acc << 6) | (unsigned)v;
     nbits += 6;
     if (nbits >= 8) {
       nbits -= 8;
       if (o >= out_cap) return -1;
       out[o++] = (uint8_t)((acc >> nbits) & 0xFF);
+      // Keep only the not-yet-emitted low bits. Without this mask acc
+      // grows without bound and overflows (UB for signed int) within
+      // a few characters of a normal pvol payload.
+      acc &= nbits ? ((1u << nbits) - 1u) : 0u;
     }
   }
   return (int)o;
@@ -770,9 +948,35 @@ static void switch_source(int idx) {
 }
 
 int main(int argc, char **argv) {
+  if (argc >= 2 && (!strcmp(argv[1], "-h") || !strcmp(argv[1], "--help"))) {
+    usage(argv[0]);
+    return 0;
+  }
+  // One-shot configuration modes: no FIFOs, no encoder, exit with 0/1/2.
+  if (argc >= 2 && (!strcmp(argv[1], "--set-speaker") ||
+                    !strcmp(argv[1], "--clear-speaker"))) {
+    int clear = !strcmp(argv[1], "--clear-speaker");
+    uint8_t mac[6] = {0, 0, 0, 0, 0, 0};
+    int dev_idx = 2;
+    if (!clear) {
+      if (argc < 3) {
+        usage(argv[0]);
+        return 1;
+      }
+      if (mac_parse(argv[2], mac) != 0) {
+        fprintf(stderr,
+                "uartrelay: bad MAC address '%s' (want AA:BB:CC:DD:EE:FF)\n",
+                argv[2]);
+        return 1;
+      }
+      dev_idx = 3;
+    }
+    const char *cdev = (argc > dev_idx) ? argv[dev_idx] : "/dev/ttyUSB0";
+    return send_speaker_config(mac, cdev);
+  }
+
   if (argc < 2) {
-    fprintf(stderr, "usage: %s <airplay-fifo> [serial-dev] [airplay-rate]\n",
-            argv[0]);
+    usage(argv[0]);
     return 1;
   }
   const char *dev = (argc > 2) ? argv[2] : "/dev/ttyUSB0";
@@ -801,6 +1005,8 @@ int main(int argc, char **argv) {
 
   signal(SIGPIPE, SIG_IGN);
 
+  const char *lv_path = getenv("UARTRELAY_LAST_VOL");
+  if (lv_path && *lv_path) g_last_vol_path = lv_path;
   load_last_vol();
   fprintf(stderr, "uartrelay: last AirPlay volume %d/127\n", g_last_vol);
 
@@ -815,7 +1021,7 @@ int main(int argc, char **argv) {
   opus_encoder_ctl(g_opus, OPUS_SET_BITRATE(OPUS_BITRATE));
 
   fprintf(stderr,
-          "uartrelay v9.3: airplay %s (%s) + spotify %s -> %s @921600 "
+          "uartrelay v9.3.1: airplay %s (%s) + spotify %s -> %s @921600 "
           "(dual-source opus 48k %dkbps, level-paced)\n",
           g_src[SRC_AIRPLAY].path, g_airplay_s16 ? "s16" : "s32-auto",
           g_src[SRC_SPOTIFY].path, dev,
